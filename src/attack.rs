@@ -18,13 +18,16 @@ pub enum Kind {
     /// Floods the bus with the highest-priority ID (0x000), so that it wins
     /// every arbitration and the other nodes can hardly send.
     Dos,
+    /// Sends frames with a random ID, length and data. `dlc` fixes the length.
+    Fuzz { dlc: Option<u8> },
 }
 
 impl Attack {
     /// The name written in the log for this attack's frames.
     pub fn class(&self) -> &'static str {
-        match self.kind {
+        match &self.kind {
             Kind::Dos => "DoS",
+            Kind::Fuzz { .. } => "Fuzzing",
         }
     }
 }
@@ -39,7 +42,17 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
             duration: Duration::from_secs(2),
             rate_hz: 5000.0,
         },
-        other => return Err(format!("unknown attack '{other}', only 'dos' so far")),
+        "fuzz" => Attack {
+            kind: Kind::Fuzz { dlc: None },
+            start: Duration::from_secs(1),
+            duration: Duration::from_secs(2),
+            rate_hz: 2000.0,
+        },
+        other => {
+            return Err(format!(
+                "unknown attack '{other}', only 'dos' and 'fuzz' so far"
+            ));
+        }
     };
     for option in options.split(',').filter(|o| !o.is_empty()) {
         let (key, value) = option
@@ -49,6 +62,10 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
             "rate" => attack.rate_hz = parse_f64(value, "rate")?,
             "start" => attack.start = parse_seconds(value, "start")?,
             "dur" => attack.duration = parse_seconds(value, "dur")?,
+            "dlc" => match &mut attack.kind {
+                Kind::Fuzz { dlc } => *dlc = Some(parse_dlc(value)?),
+                _ => return Err("dlc is only for the fuzz attack".to_string()),
+            },
             _ => return Err(format!("unknown attack option '{key}'")),
         }
     }
@@ -62,6 +79,13 @@ fn parse_f64(text: &str, name: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(value) if value.is_finite() => Ok(value),
         _ => Err(format!("bad {name} '{text}'")),
+    }
+}
+
+fn parse_dlc(text: &str) -> Result<u8, String> {
+    match text.parse() {
+        Ok(dlc) if dlc <= 8 => Ok(dlc),
+        _ => Err(format!("bad dlc '{text}', use 0 to 8")),
     }
 }
 
@@ -96,9 +120,26 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_defaults_and_fixed_length() {
+        let attack = parse("fuzz").unwrap();
+        assert_eq!(attack.kind, Kind::Fuzz { dlc: None });
+        assert_eq!(attack.rate_hz, 2000.0);
+        assert_eq!(attack.class(), "Fuzzing");
+        assert_eq!(
+            parse("fuzz:dlc=3").unwrap().kind,
+            Kind::Fuzz { dlc: Some(3) }
+        );
+    }
+
+    #[test]
     fn mistakes_are_reported() {
         for (spec, error) in [
-            ("spoof", "unknown attack 'spoof', only 'dos' so far"),
+            (
+                "spoof",
+                "unknown attack 'spoof', only 'dos' and 'fuzz' so far",
+            ),
+            ("fuzz:dlc=9", "bad dlc '9', use 0 to 8"),
+            ("dos:dlc=2", "dlc is only for the fuzz attack"),
             ("dos:rate", "bad attack option 'rate', use key=value"),
             ("dos:rate=0", "rate must be greater than 0"),
             ("dos:rate=x", "bad rate 'x'"),

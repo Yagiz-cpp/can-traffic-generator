@@ -10,7 +10,7 @@ to inject labelled attacks (DoS, fuzzing, spoofing, suspension, masquerade).
 ## Status
 
 **Early development.** The program sends all messages of a catalogue
-periodically, with random data, and can add a denial-of-service attack. Other
+periodically, with random data, and can add a denial-of-service or fuzzing attack. More
 attacks are planned.
 
 ```sh
@@ -42,21 +42,29 @@ cargo test
 ./tests/run_vm.sh <kernel version>
 ```
 
-## A denial-of-service attack
+## Attacks
 
-With `attack=dos`, an extra attacker floods the bus with the highest-priority ID
-(`000`), which wins every arbitration. On a `tvcan` bus this delays or blocks the
-normal messages; on plain `vcan`, which has no bus speed, it only adds frames.
+An attack runs alongside the normal traffic, from `start` to `start + dur`
+seconds, then stops while the normal traffic continues until Ctrl-C. Every attack
+frame is logged with `label` 1, its `class`, and `attacker` as the source, so a
+detector can be checked against them. Common keys: `rate` (frames per second),
+`start` and `dur` (seconds).
+
+**Denial of service** (`attack=dos`) floods the bus with the highest-priority ID
+(`000`), which wins every arbitration. On a `tvcan` bus this delays the normal
+messages; on plain `vcan`, which has no bus speed, it only adds frames.
 
 ```sh
 cargo run -- examples/catalog.csv vcan0 run1.log attack=dos:rate=2000,start=1,dur=2
 ```
 
-The attacker runs from `start` to `start + dur` seconds and then stops, while the
-normal traffic continues until Ctrl-C. Its frames are written to the log with
-`label` 1, `class` `DoS` and `attacker` as the source, so a detector can be
-checked against them. Keys: `rate` (frames per second), `start` and `dur`
-(seconds).
+**Fuzzing** (`attack=fuzz`) sends frames with a random ID, a random length and
+random data, to see how a detector reacts to malformed or unexpected traffic.
+`dlc=N` fixes the length instead. Its frames are logged with `class` `Fuzzing`.
+
+```sh
+cargo run -- examples/catalog.csv vcan0 run1.log attack=fuzz:rate=1000,start=1,dur=2
+```
 
 ## License
 

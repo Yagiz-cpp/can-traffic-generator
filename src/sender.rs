@@ -10,7 +10,7 @@ use nix::errno::Errno;
 use nix::sys::signal::{SigSet, Signal};
 use socketcan::{CanFrame, CanSocket, EmbeddedFrame, Socket, StandardId};
 
-use crate::attack::Attack;
+use crate::attack::{Attack, Kind};
 use crate::catalog::Message;
 use crate::log::{Entry, Log};
 use crate::random::Random;
@@ -60,7 +60,8 @@ pub fn send_all(
     let mut threads = Vec::new();
     let mut stoppers = Vec::new();
 
-    for ecu in create_ecus(messages, seed) {
+    let mut seeds = Random::new(seed);
+    for ecu in create_ecus(messages, &mut seeds) {
         let shared = Arc::clone(&shared);
         let results = results.clone();
         let (stopper, stopped) = mpsc::channel();
@@ -74,10 +75,11 @@ pub fn send_all(
     if let Some(attack) = attack {
         let shared = Arc::clone(&shared);
         let results = results.clone();
+        let seed = seeds.next();
         let (stopper, stopped) = mpsc::channel();
         stoppers.push(stopper);
         threads.push(thread::spawn(move || {
-            if let Err(error) = run_attack(&shared, &attack, &stopped) {
+            if let Err(error) = run_attack(&shared, &attack, seed, &stopped) {
                 let _ = results.send(Err(error));
             }
         }));
@@ -114,8 +116,7 @@ fn block_stop_signals() -> nix::Result<SigSet> {
 
 /// Each ECU gets seeds of its own: otherwise, messages with the same period
 /// would always be sent together, with the same data.
-fn create_ecus(messages: Vec<Message>, seed: u64) -> Vec<Ecu> {
-    let mut seeds = Random::new(seed);
+fn create_ecus(messages: Vec<Message>, seeds: &mut Random) -> Vec<Ecu> {
     messages
         .into_iter()
         .map(|message| Ecu {
@@ -182,9 +183,14 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), 
 
 /// Sends the attack's frames during its time window. Only DoS so far: a flood of
 /// the highest-priority ID (0x000) with no data. The normal traffic goes on.
-fn run_attack(shared: &Shared, attack: &Attack, stopped: &Receiver<()>) -> Result<(), String> {
-    let frame = build_frame(0x000, 0, &[0; 8]).ok_or("cannot build the attack frame")?;
+fn run_attack(
+    shared: &Shared,
+    attack: &Attack,
+    seed: u64,
+    stopped: &Receiver<()>,
+) -> Result<(), String> {
     let class = attack.class();
+    let mut random = Random::new(seed);
     let interval = Duration::from_secs_f64(1.0 / attack.rate_hz);
     let end = attack.start + attack.duration;
     let mut target = attack.start;
@@ -196,6 +202,8 @@ fn run_attack(shared: &Shared, attack: &Attack, stopped: &Receiver<()>) -> Resul
         if shared.start.elapsed() >= end {
             break;
         }
+        let (id, len, data) = attack_payload(&attack.kind, &mut random);
+        let frame = build_frame(id, len, &data).ok_or("cannot build the attack frame")?;
         let ready = shared.start.elapsed();
         if send_frame(&shared.socket, &frame)? {
             let sent = shared.start.elapsed();
@@ -205,9 +213,9 @@ fn run_attack(shared: &Shared, attack: &Attack, stopped: &Receiver<()>) -> Resul
                 .write(&Entry {
                     sent,
                     ready,
-                    id: 0x000,
-                    len: 0,
-                    data: [0; 8],
+                    id,
+                    len,
+                    data,
                     attack: Some(class),
                 })
                 .map_err(|e| format!("cannot write the log: {e}"))?;
@@ -217,6 +225,20 @@ fn run_attack(shared: &Shared, attack: &Attack, stopped: &Receiver<()>) -> Resul
         target += interval;
     }
     Ok(())
+}
+
+/// The ID, length and data of the next attack frame.
+fn attack_payload(kind: &Kind, random: &mut Random) -> (u32, u8, [u8; 8]) {
+    match *kind {
+        // DoS: always the highest priority, with no data.
+        Kind::Dos => (0x000, 0, [0; 8]),
+        // Fuzzing: a random standard ID, a random (or fixed) length, random data.
+        Kind::Fuzz { dlc } => {
+            let id = random.below(0x800) as u32;
+            let len = dlc.unwrap_or_else(|| random.below(9) as u8);
+            (id, len, random_data(random, len))
+        }
+    }
 }
 
 /// Returns false if the queue of the interface stays full. On a busy bus this is
@@ -259,7 +281,7 @@ mod tests {
             period: Duration::from_millis(10),
             len: 8,
         };
-        create_ecus(vec![message(0x100), message(0x200)], seed)
+        create_ecus(vec![message(0x100), message(0x200)], &mut Random::new(seed))
     }
 
     #[test]
@@ -285,6 +307,21 @@ mod tests {
         for i in 0..8 {
             assert_eq!(all.iter().any(|data| data[i] != 0), i < 3, "byte {i}");
         }
+    }
+
+    #[test]
+    fn dos_payload_is_fixed_and_fuzz_payload_is_repeatable() {
+        assert_eq!(
+            attack_payload(&Kind::Dos, &mut Random::new(1)),
+            (0, 0, [0; 8])
+        );
+        let fuzz = |seed| attack_payload(&Kind::Fuzz { dlc: None }, &mut Random::new(seed));
+        let (id, len, _) = fuzz(1);
+        assert!(id <= 0x7FF && len <= 8);
+        assert_eq!(fuzz(1), fuzz(1));
+        assert_ne!(fuzz(1), fuzz(2));
+        let (_, len, _) = attack_payload(&Kind::Fuzz { dlc: Some(3) }, &mut Random::new(9));
+        assert_eq!(len, 3);
     }
 
     #[test]

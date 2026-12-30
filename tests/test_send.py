@@ -265,6 +265,38 @@ def test_dos(kind):
               f"normal frames through: {idle_n} vs {flood_n}")
 
 
+def test_fuzz(kind):
+    """Fuzzing: random IDs, lengths and data, labelled Fuzzing in the log."""
+    names = ["tvcan0", "tvcan1"] if kind == "tvcan" else ["vcan0"]
+    fresh_interfaces(kind, names, 500000 if kind == "tvcan" else None)
+    listener = open_listener(names[-1])
+    _, _, rows, _ = record(names[0], listener, 3, seed=2,
+                           attack="fuzz:rate=1000,start=1,dur=1")
+    fuzz = [r for r in rows if r["label"] == "1"]
+    ids = {r["id"] for r in fuzz}
+    lengths = {int(r["len"]) for r in fuzz}
+    check(f"{kind}: fuzz frames are labelled Fuzzing from the attacker",
+          (all(r["class"] == "Fuzzing" and r["source"] == "attacker"
+               for r in fuzz), len(fuzz) > 500), (True, True))
+    check(f"{kind}: fuzz uses many IDs and several lengths",
+          (len(ids) > 300, len(lengths) >= 7), (True, True))
+    check(f"{kind}: normal frames stay Normal",
+          all(r["class"] == "Normal" for r in rows if r["label"] == "0"), True)
+    print(f"     {len(fuzz)} fuzz frames, {len(ids)} different IDs, "
+          f"lengths {min(lengths)}..{max(lengths)}")
+
+    if kind == "vcan":  # a lossless bus, so the same seed repeats exactly
+        def payloads(seed):
+            _, _, rows, _ = record("vcan0", open_listener("vcan0"), 2, seed=seed,
+                                   attack="fuzz:rate=1000,start=0,dur=1")
+            return [(r["id"], r["len"], tuple(r[f"d{i}"] for i in range(8)))
+                    for r in rows if r["label"] == "1"][:200]
+        same, again, other = payloads(3), payloads(3), payloads(4)
+        check("vcan: same seed, same fuzz frames",
+              (same == again, same != []), (True, True))
+        check("vcan: other seed, other fuzz frames", same != other, True)
+
+
 def test_full_queue():
     """A bus that is far too slow: drop frames, count them, and go on."""
     must("rmmod", "tvcan")
@@ -298,7 +330,10 @@ def main():
           (1, "Error: bad seed 'abc', use a whole number"))
     check("unknown attack",
           error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=spoof"),
-          (1, "Error: unknown attack 'spoof', only 'dos' so far"))
+          (1, "Error: unknown attack 'spoof', only 'dos' and 'fuzz' so far"))
+    check("dlc only for fuzz",
+          error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=dos:dlc=2"),
+          (1, "Error: dlc is only for the fuzz attack"))
     check("unknown option", error_of(CATALOG, "vcan0", "/tmp/a.csv", "huh=1"),
           (1, "Error: unknown option 'huh=1', use seed=N or attack=SPEC"))
     must("ip", "link", "add", "vcan9", "type", "vcan")
@@ -309,10 +344,12 @@ def main():
         must("insmod", sys.argv[1])
         test_sending("tvcan")
         test_dos("tvcan")
+        test_fuzz("tvcan")
         test_full_queue()
     else:
         test_sending("vcan")
         test_dos("vcan")
+        test_fuzz("vcan")
     print("all passed" if not failures else f"{failures} FAILED")
     sys.exit(bool(failures))
 
