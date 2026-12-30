@@ -9,8 +9,8 @@ to inject labelled attacks (DoS, fuzzing, spoofing, suspension, masquerade).
 
 ## Status
 
-**Early development.** So far, the program sends only the first message of a
-catalogue, with data bytes that are all 0. There are no attacks yet.
+**Early development.** So far, the program sends all messages of a catalogue
+periodically, with data bytes that are all 0. There are no attacks yet.
 
 ```sh
 cargo run -- examples/catalog.csv vcan0

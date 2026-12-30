@@ -1,6 +1,7 @@
-//! Sends one message of the catalogue periodically, like one ECU.
+//! Sends the messages of the catalogue periodically, each like one ECU.
 
 use std::io;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
 
@@ -8,8 +9,29 @@ use socketcan::{CanFrame, CanSocket, EmbeddedFrame, Socket, StandardId};
 
 use crate::catalog::Message;
 
-/// Sends the message until an error occurs. The data bytes are all 0 for now.
-pub fn send_periodically(socket: &CanSocket, message: &Message) -> io::Result<()> {
+/// Sends all messages at the same time, each from its own thread. Runs until the
+/// first error in any of them.
+pub fn send_all(socket: CanSocket, messages: Vec<Message>) -> io::Result<()> {
+    let socket = Arc::new(socket);
+    let (results, first_result) = mpsc::channel();
+
+    for message in messages {
+        let socket = Arc::clone(&socket);
+        let results = results.clone();
+        thread::spawn(move || {
+            let result = send_periodically(&socket, &message);
+            // This fails only if send_all() has already returned.
+            let _ = results.send(result);
+        });
+    }
+    // Only the threads can send results now: if all are gone, recv() returns.
+    drop(results);
+
+    first_result.recv().unwrap_or(Ok(()))
+}
+
+/// Sends one message until an error occurs. The data bytes are all 0 for now.
+fn send_periodically(socket: &CanSocket, message: &Message) -> io::Result<()> {
     let frame = build_frame(message).ok_or(io::ErrorKind::InvalidInput)?;
 
     let mut next = Instant::now();

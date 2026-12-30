@@ -8,8 +8,10 @@ import time
 
 PROGRAM = "target/release/can-traffic-generator"
 CATALOG = "examples/catalog.csv"
-COUNT = 1000
-PERIOD_US = 10000  # of the first message in the example catalogue
+SECONDS = 10
+MESSAGES = {  # the example catalogue: ID: (period in us, data bytes)
+    0x100: (10000, 8), 0x200: (20000, 8), 0x400: (50000, 4), 0x500: (100000, 2),
+}
 SO_TIMESTAMPNS = 35
 failures = 0
 
@@ -48,22 +50,29 @@ def test_sending(kind):
 
     process = subprocess.Popen([PROGRAM, CATALOG, names[0]],
                                stdout=subprocess.DEVNULL)
-    frames, times = set(), []
-    for _ in range(COUNT):
-        data, control, _, _ = listener.recvmsg(16, 64)
+    times, wrong = {can_id: [] for can_id in MESSAGES}, []
+    end = time.monotonic() + SECONDS
+    while time.monotonic() < end:
+        frame, control, _, _ = listener.recvmsg(16, 64)
         sec, nsec = struct.unpack("=qq", control[0][2])
-        frames.add(data)
-        times.append((sec * 10**9 + nsec) / 1000)
+        can_id = struct.unpack_from("=I", frame)[0]
+        length = MESSAGES.get(can_id, (0, 0))[1]
+        if frame != struct.pack("=IB3x8s", can_id, length, bytes(8)):
+            wrong.append(frame)
+        times.setdefault(can_id, []).append((sec * 10**9 + nsec) / 1000)
 
-    check(f"{kind}: always ID 100 with 8 zero bytes", frames,
-          {struct.pack("=IB3x8s", 0x100, 8, bytes(8))})
-    # Where should frame n be, counted from the first one?
-    late = [t - times[0] - n * PERIOD_US for n, t in enumerate(times)]
-    gaps = [b - a for a, b in zip(times, times[1:])]
-    check(f"{kind}: no drift after {COUNT} frames", abs(late[-1]) < 3000, True)
-    print(f"     last frame {late[-1]:+.0f} us off, average period "
-          f"{sum(gaps) / len(gaps):.2f} us, gaps {min(gaps):.0f} to "
-          f"{max(gaps):.0f} us")
+    check(f"{kind}: only the IDs of the catalogue", set(times), set(MESSAGES))
+    check(f"{kind}: right length and data", wrong, [])
+    for can_id, (period, _) in MESSAGES.items():
+        stamps = times[can_id]
+        # a missing frame would shift all later ones by a whole period
+        off = stamps[-1] - stamps[0] - (len(stamps) - 1) * period
+        enough = len(stamps) >= SECONDS * 10**6 / period - 2
+        check(f"{kind}: ID {can_id:03x}, none missing and no drift",
+              (enough, abs(off) < 3000), (True, True))
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        print(f"     {len(stamps)} frames, last one {off:+.0f} us off, "
+              f"gaps {min(gaps):.0f} to {max(gaps):.0f} us")
 
     must("ip", "link", "set", names[0], "down")
     check(f"{kind}: stops with an error if the interface goes down",
@@ -76,10 +85,11 @@ def main():
           (1, "Error: nocan0: No such device (os error 19)"))
     check("missing catalogue", error_of("nofile", "vcan0"),
           (1, "Error: nofile: No such file or directory (os error 2)"))
-    test_sending("vcan")
     if len(sys.argv) > 1:
         must("insmod", sys.argv[1])
         test_sending("tvcan")
+    else:
+        test_sending("vcan")
     print("all passed" if not failures else f"{failures} FAILED")
     sys.exit(bool(failures))
 

@@ -25,11 +25,9 @@ fn run(catalog_path: &str, interface: &str) -> Result<(), String> {
     let messages = catalog::parse(&text).map_err(|e| format!("{catalog_path}: {e}"))?;
     let socket = CanSocket::open(interface).map_err(|e| format!("{interface}: {e}"))?;
 
-    // For now, only the first message of the catalogue is sent.
-    let message = &messages[0];
     println!(
-        "Sending ID {:03x} ({} bytes) every {:?} on {interface}, stop with Ctrl-C",
-        message.id, message.len, message.period
+        "Sending {} messages on {interface}, stop with Ctrl-C",
+        messages.len()
     );
-    sender::send_periodically(&socket, message).map_err(|e| format!("{interface}: {e}"))
+    sender::send_all(socket, messages).map_err(|e| format!("{interface}: {e}"))
 }
