@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Runs in the virtual machine: are the frames right, and on time?"""
 import csv
+import os
+import signal
 import socket
 import struct
 import subprocess
@@ -13,6 +15,7 @@ SECONDS = 10
 MESSAGES = {  # the example catalogue: ID: (period in us, data bytes)
     0x100: (10000, 8), 0x200: (20000, 8), 0x400: (50000, 4), 0x500: (100000, 2),
 }
+SO_RCVBUFFORCE = 33
 SO_TIMESTAMPNS = 35
 failures = 0
 
@@ -41,16 +44,23 @@ def error_of(*args):
 def open_listener(interface):
     s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
     s.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+    s.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 16 << 20)
     s.bind((interface,))
     return s
 
 
-def record(interface, listener, seconds, seed, stop):
-    """Run the program until stop(process). Returns its exit code, the frames
-    as (time in us, ID, data) and the lines of its log."""
+def ctrl_c(process):
+    process.send_signal(signal.SIGINT)
+
+
+def record(interface, listener, seconds, seed=1, stop=ctrl_c, catalog=CATALOG,
+           rest=0.2):
+    """Run the program until stop(process), then listen for `rest` seconds.
+    Returns its exit code, the frames as (time in us, ID, data), the lines of
+    its log and its last output line."""
     log = f"/tmp/{time.monotonic_ns()}.csv"
-    process = subprocess.Popen([PROGRAM, CATALOG, interface, log, str(seed)],
-                               stdout=subprocess.DEVNULL)
+    process = subprocess.Popen([PROGRAM, catalog, interface, log, str(seed)],
+                               stdout=subprocess.PIPE, text=True)
     frames = []
     end = time.monotonic() + seconds
     listener.settimeout(2)
@@ -58,7 +68,7 @@ def record(interface, listener, seconds, seed, stop):
         if end and time.monotonic() > end:
             stop(process)
             process.wait(timeout=5)
-            listener.settimeout(0.2)  # only fetch what was already sent
+            listener.settimeout(rest)  # only fetch what was already sent
             end = None
         try:
             frame, control, _, _ = listener.recvmsg(16, 64)
@@ -70,7 +80,9 @@ def record(interface, listener, seconds, seed, stop):
         can_id, length, data = struct.unpack("=IB3x8s", frame)
         frames.append(((sec * 10**9 + nsec) / 1000, can_id, data[:length]))
     with open(log) as f:
-        return process.returncode, frames, list(csv.DictReader(f))
+        rows = list(csv.DictReader(f))
+    os.remove(log)
+    return process.returncode, frames, rows, process.stdout.read().splitlines()[-1]
 
 
 def by_id(items, get_id):
@@ -88,8 +100,7 @@ def check_log(kind, frames, rows):
     after_ready, after_sent = [], []
     for can_id, sent in received.items():
         lines = logged.get(can_id, [])
-        # killed between sending and logging: at most the last frame of an ECU
-        missing += len(sent) - len(lines) not in (0, 1)
+        missing += len(sent) != len(lines)
         for (stamp, _, data), row in zip(sent, lines):
             columns = [row[f"d{i}"] for i in range(8)]
             wrong += (int(row["len"]) != len(data) or
@@ -114,9 +125,11 @@ def test_sending(kind):
         must("ip", "link", "add", name, "type", kind)
         must("ip", "link", "set", name, "up")
     listener = open_listener(names[-1])
-    kill = subprocess.Popen.kill
 
-    _, frames, rows = record(names[0], listener, SECONDS, 1, kill)
+    code, frames, rows, summary = record(names[0], listener, SECONDS)
+    check(f"{kind}: Ctrl-C is a normal end, with a summary", (code, summary),
+          (0, f"Stopped: {len(frames)} frames sent, 0 dropped because the "
+              "queue was full"))
     received = by_id(frames, lambda f: f[1])
     check(f"{kind}: only the IDs of the catalogue, with their lengths",
           {i: {len(f[2]) for f in fs} for i, fs in received.items()},
@@ -138,7 +151,7 @@ def test_sending(kind):
 
     runs = []
     for seed in (5, 5, 6):
-        ids = by_id(record(names[0], listener, 0.5, seed, kill)[1],
+        ids = by_id(record(names[0], listener, 0.5, seed)[1],
                     lambda f: f[1])
         first = min(fs[0][0] for fs in ids.values())
         runs.append(([ids[i][0][0] - first for i in MESSAGES],
@@ -151,13 +164,68 @@ def test_sending(kind):
     check(f"{kind}: the seed also decides the data",
           (first_data == again_data, first_data == other_data), (True, False))
 
-    code, frames, rows = record(
+    test_stopping(kind, names[0], listener)
+
+    code, frames, rows, _ = record(
         names[0], listener, 0.5, 1,
         lambda _: must("ip", "link", "set", names[0], "down"))
     check(f"{kind}: stops with an error if the interface goes down", code, 1)
     if kind == "vcan":  # tvcan throws away frames that wait or are on the wire
         extra = len(rows) - len(frames)
         check("vcan: frames that failed are not in the log", extra <= 0, True)
+
+
+def write_catalog(path, messages):
+    with open(path, "w") as f:
+        f.write("id,period_us,p10_us,p50_us,p90_us,count,dlc\n")
+        for can_id, period, length in messages:
+            f.write(f"{can_id:#x},{period},0,0,0,0,{length}\n")
+    return path
+
+
+def test_stopping(kind, interface, listener):
+    """Stop many times while frames are being sent: none may be missing."""
+    # so many frames that some thread is always between sending and logging
+    busy = write_catalog("/tmp/busy.csv",
+                         [(0x100 + i, 1000, 1) for i in range(40)])
+    wrong = total = 0
+    for n in range(40):
+        stop = (ctrl_c, subprocess.Popen.terminate)[n % 2]
+        code, frames, rows, _ = record(interface, listener, 0.05 + n / 10000,
+                                       n, stop, busy, 0.05)
+        wrong += (code, len(frames)) != (0, len(rows)) or not rows
+        total += len(frames)
+    check(f"{kind}: stopped 40 times, log always complete", wrong, 0)
+    print(f"     {total} frames in these runs")
+
+    slow = write_catalog("/tmp/slow.csv", [(0x100, 5000, 1), (0x200, 10**8, 1)])
+    before = time.monotonic()
+    record(interface, listener, 0.2, catalog=slow, rest=0.05)
+    check(f"{kind}: does not wait for a message with a period of 100 s",
+          time.monotonic() - before < 1, True)
+
+
+def test_full_queue():
+    """A bus that is far too slow: drop frames, count them, and go on."""
+    must("rmmod", "tvcan")
+    must("insmod", sys.argv[1], "bitrate=10000")
+    for name in ("tvcan0", "tvcan1"):
+        must("ip", "link", "add", name, "type", "tvcan")
+        must("ip", "link", "set", name, "up")
+    # about 180 frames/s, but a frame needs around 10 ms; at the end, the
+    # queue (over 40 frames) needs most of a second to become empty
+    code, frames, rows, summary = record("tvcan0", open_listener("tvcan1"), 4)
+    sent, dropped = (int(word) for word in summary.split() if word.isdigit())
+    print(f"     {summary}")
+    check("full queue: goes on until Ctrl-C and drops frames",
+          (code, dropped > 100), (0, True))
+    check("full queue: the log has exactly the frames that arrived",
+          (sorted((f[1], f[2].ljust(8, b"\0")) for f in frames), len(rows)),
+          (sorted((int(r["id"], 16), bytes.fromhex(
+              "".join(r[f"d{i}"] for i in range(8)))) for r in rows), sent))
+    planned = sum(4 * 10**6 / period for period, _ in MESSAGES.values())
+    check("full queue: sent + dropped is what was planned",
+          abs(sent + dropped - planned) < 15, True)
 
 
 def main():
@@ -175,6 +243,7 @@ def main():
     if len(sys.argv) > 1:
         must("insmod", sys.argv[1])
         test_sending("tvcan")
+        test_full_queue()
     else:
         test_sending("vcan")
     print("all passed" if not failures else f"{failures} FAILED")

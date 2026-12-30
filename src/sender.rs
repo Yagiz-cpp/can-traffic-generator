@@ -1,9 +1,13 @@
 //! Sends the messages of the catalogue periodically, each like one ECU.
 
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
+use nix::sys::signal::{SigSet, Signal};
 use socketcan::{CanFrame, CanSocket, EmbeddedFrame, Socket, StandardId};
 
 use crate::catalog::Message;
@@ -11,11 +15,17 @@ use crate::log::{Entry, Log};
 use crate::random::Random;
 use crate::schedule::Schedule;
 
+/// If the queue of the interface is full, how often and when to try again?
+const ATTEMPTS: u32 = 5;
+const RETRY_DELAY: Duration = Duration::from_micros(100);
+
 /// What all threads use together.
 struct Shared {
     socket: CanSocket,
     log: Log,
     start: Instant,
+    sent: AtomicU64,
+    dropped: AtomicU64,
 }
 
 /// One message, with everything its thread needs to send it.
@@ -25,35 +35,68 @@ struct Ecu {
     data: Random,
 }
 
-/// Sends all messages at the same time, each from its own thread. Runs until the
-/// first error in any of them.
+/// Sends all messages at the same time, each from its own thread. Runs until
+/// Ctrl-C, which is a normal end, or until the first error in any thread.
 pub fn send_all(
     socket: CanSocket,
     log: Log,
     messages: Vec<Message>,
     seed: u64,
 ) -> Result<(), String> {
-    let ecus = create_ecus(messages, seed);
+    // Before starting threads: they inherit that these signals do not kill us.
+    let signals = block_stop_signals().map_err(|e| format!("signals: {e}"))?;
+
     let shared = Arc::new(Shared {
         socket,
         log,
         start: Instant::now(),
+        sent: AtomicU64::new(0),
+        dropped: AtomicU64::new(0),
     });
+    // The first result that arrives here ends the program.
     let (results, first_result) = mpsc::channel();
+    let mut threads = Vec::new();
+    let mut stoppers = Vec::new();
 
-    for ecu in ecus {
+    for ecu in create_ecus(messages, seed) {
         let shared = Arc::clone(&shared);
         let results = results.clone();
-        thread::spawn(move || {
-            let result = run_ecu(&shared, ecu);
-            // This fails only if send_all() has already returned.
-            let _ = results.send(result);
-        });
+        let (stopper, stopped) = mpsc::channel();
+        stoppers.push(stopper);
+        threads.push(thread::spawn(move || {
+            if let Err(error) = run_ecu(&shared, ecu, &stopped) {
+                let _ = results.send(Err(error));
+            }
+        }));
     }
-    // Only the threads can send results now: if all are gone, recv() returns.
-    drop(results);
+    thread::spawn(move || {
+        if signals.wait().is_ok() {
+            let _ = results.send(Ok(()));
+        }
+    });
 
-    first_result.recv().unwrap_or(Ok(()))
+    let result = first_result.recv().unwrap_or(Ok(()));
+
+    // Wakes up all ECUs. Each one still logs the frame it has just sent.
+    drop(stoppers);
+    for thread in threads {
+        let _ = thread.join();
+    }
+    println!(
+        "Stopped: {} frames sent, {} dropped because the queue was full",
+        shared.sent.load(Ordering::Relaxed),
+        shared.dropped.load(Ordering::Relaxed)
+    );
+    result
+}
+
+/// Ctrl-C (SIGINT) and `kill` (SIGTERM) now wait until we ask for them.
+fn block_stop_signals() -> nix::Result<SigSet> {
+    let mut signals = SigSet::empty();
+    signals.add(Signal::SIGINT);
+    signals.add(Signal::SIGTERM);
+    signals.thread_block()?;
+    Ok(signals)
 }
 
 /// Each ECU gets seeds of its own: otherwise, messages with the same period
@@ -70,8 +113,8 @@ fn create_ecus(messages: Vec<Message>, seed: u64) -> Vec<Ecu> {
         .collect()
 }
 
-/// Sends one message until an error occurs.
-fn run_ecu(shared: &Shared, mut ecu: Ecu) -> Result<(), String> {
+/// Sends one message until an error occurs or the other end of `stopped` is gone.
+fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), String> {
     let Message { id, len, .. } = ecu.message;
 
     for time in ecu.schedule {
@@ -79,15 +122,20 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu) -> Result<(), String> {
         let frame = build_frame(id, len, &data).ok_or("impossible ID or length")?;
 
         // Wait for a point in time, not for a period: being late once does not
-        // delay all later frames.
-        thread::sleep(time.saturating_sub(shared.start.elapsed()));
+        // delay all later frames. Nothing is ever sent to `stopped`, so this is
+        // a sleep that ends early when send_all() drops the other end.
+        let wait = time.saturating_sub(shared.start.elapsed());
+        if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+            return Ok(());
+        }
 
         let ready = shared.start.elapsed();
-        shared
-            .socket
-            .write_frame(&frame)
-            .map_err(|e| format!("cannot send: {e}"))?;
+        if !send_frame(&shared.socket, &frame)? {
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let sent = shared.start.elapsed();
+        shared.sent.fetch_add(1, Ordering::Relaxed);
 
         // After sending, so that the log never contains a frame that failed.
         shared
@@ -102,6 +150,21 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu) -> Result<(), String> {
             .map_err(|e| format!("cannot write the log: {e}"))?;
     }
     Ok(())
+}
+
+/// Returns false if the queue of the interface stays full. On a busy bus this is
+/// normal, so it is not an error.
+fn send_frame(socket: &CanSocket, frame: &CanFrame) -> Result<bool, String> {
+    for _ in 0..ATTEMPTS {
+        match socket.write_frame(frame) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.raw_os_error() == Some(Errno::ENOBUFS as i32) => {
+                thread::sleep(RETRY_DELAY);
+            }
+            Err(e) => return Err(format!("cannot send: {e}")),
+        }
+    }
+    Ok(false)
 }
 
 /// Random values in the first `len` bytes, 0 in the others.
@@ -122,7 +185,6 @@ fn build_frame(id: u32, len: u8, data: &[u8; 8]) -> Option<CanFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn two_ecus(seed: u64) -> Vec<Ecu> {
         let message = |id| Message {

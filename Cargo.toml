@@ -5,4 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 socketcan = { version = "4.0.0", default-features = false }

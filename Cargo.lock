@@ -18,6 +18,7 @@ checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
 name = "can-traffic-generator"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "socketcan",
 ]
 
