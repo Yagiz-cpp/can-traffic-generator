@@ -17,6 +17,8 @@ pub struct Entry {
     pub len: u8,
     /// Bytes after the first `len` are 0.
     pub data: [u8; 8],
+    /// None for normal traffic; Some(class) for an attack frame.
+    pub attack: Option<&'static str>,
 }
 
 /// The log file, shared by all threads.
@@ -42,17 +44,25 @@ impl Log {
     }
 }
 
-/// Label 0 and class "Normal": there are no attacks yet.
+/// Normal frames get label 0 and class "Normal"; attack frames label 1, the
+/// attack's class and "attacker" as the source.
 fn format_line(entry: &Entry) -> String {
     let data: Vec<String> = entry.data.iter().map(|b| format!("{b:02X}")).collect();
+    let (source, label, class) = match entry.attack {
+        // the catalogue has no names for the ECUs, so the ID is the source
+        None => (format!("0x{:03X}", entry.id), 0, "Normal"),
+        Some(class) => ("attacker".to_string(), 1, class),
+    };
     format!(
-        "{},{},0x{:03X},{},{},0x{:03X},0,Normal\n",
+        "{},{},0x{:03X},{},{},{},{},{}\n",
         entry.sent.as_micros(),
         entry.ready.as_micros(),
         entry.id,
         entry.len,
         data.join(","),
-        entry.id, // the source: the catalogue has no names for the ECUs
+        source,
+        label,
+        class,
     )
 }
 
@@ -68,11 +78,28 @@ mod tests {
             id: 0x1A,
             len: 2,
             data: [0xAB, 5, 0, 0, 0, 0, 0, 0],
+            attack: None,
         });
         assert_eq!(
             line,
             "1234,1200,0x01A,2,AB,05,00,00,00,00,00,00,0x01A,0,Normal\n"
         );
         assert_eq!(line.split(',').count(), HEADER.split(',').count());
+    }
+
+    #[test]
+    fn an_attack_frame_is_labelled() {
+        let line = format_line(&Entry {
+            sent: Duration::from_micros(10),
+            ready: Duration::from_micros(9),
+            id: 0,
+            len: 0,
+            data: [0; 8],
+            attack: Some("DoS"),
+        });
+        assert_eq!(
+            line,
+            "10,9,0x000,0,00,00,00,00,00,00,00,00,attacker,1,DoS\n"
+        );
     }
 }

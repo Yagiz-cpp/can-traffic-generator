@@ -1,3 +1,4 @@
+mod attack;
 mod catalog;
 mod log;
 mod random;
@@ -12,15 +13,14 @@ use crate::log::Log;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let result = match args.as_slice() {
-        [_, catalog, interface, log] => run(catalog, interface, log, "1"),
-        [_, catalog, interface, log, seed] => run(catalog, interface, log, seed),
-        _ => Err(
-            "usage: can-traffic-generator <catalog.csv> <CAN interface> <new log file> [seed]"
-                .to_string(),
-        ),
+    let [_, catalog, interface, log, options @ ..] = args.as_slice() else {
+        eprintln!(
+            "usage: can-traffic-generator <catalog.csv> <CAN interface> <new log file> \
+             [seed=N] [attack=SPEC]"
+        );
+        return ExitCode::FAILURE;
     };
-    match result {
+    match run(catalog, interface, log, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -29,18 +29,46 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(catalog_path: &str, interface: &str, log_path: &str, seed: &str) -> Result<(), String> {
-    let seed = seed
-        .parse()
-        .map_err(|_| format!("bad seed '{seed}', use a whole number"))?;
+fn run(
+    catalog_path: &str,
+    interface: &str,
+    log_path: &str,
+    options: &[String],
+) -> Result<(), String> {
+    let mut seed = 1;
+    let mut attack = None;
+    for option in options {
+        match option.split_once('=') {
+            Some(("seed", value)) => {
+                seed = value
+                    .parse()
+                    .map_err(|_| format!("bad seed '{value}', use a whole number"))?;
+            }
+            Some(("attack", value)) => attack = Some(attack::parse(value)?),
+            _ => {
+                return Err(format!(
+                    "unknown option '{option}', use seed=N or attack=SPEC"
+                ));
+            }
+        }
+    }
+
     let text = std::fs::read_to_string(catalog_path).map_err(|e| format!("{catalog_path}: {e}"))?;
     let messages = catalog::parse(&text).map_err(|e| format!("{catalog_path}: {e}"))?;
     let socket = CanSocket::open(interface).map_err(|e| format!("{interface}: {e}"))?;
     let log = Log::create(log_path).map_err(|e| format!("{log_path}: {e}"))?;
 
-    println!(
-        "Sending {} messages on {interface} with seed {seed}, stop with Ctrl-C",
-        messages.len()
-    );
-    sender::send_all(socket, log, messages, seed)
+    match &attack {
+        None => println!(
+            "Sending {} messages on {interface} with seed {seed}, stop with Ctrl-C",
+            messages.len()
+        ),
+        Some(attack) => println!(
+            "Sending {} messages and a {} attack on {interface} with seed {seed}, \
+             stop with Ctrl-C",
+            messages.len(),
+            attack.class()
+        ),
+    }
+    sender::send_all(socket, log, messages, seed, attack)
 }

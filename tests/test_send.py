@@ -49,18 +49,26 @@ def open_listener(interface):
     return s
 
 
+def busy_ns():
+    """How long tvcan's bus has been busy since the module was loaded, in ns."""
+    with open("/sys/module/tvcan/parameters/busy_ns") as f:
+        return int(f.read())
+
+
 def ctrl_c(process):
     process.send_signal(signal.SIGINT)
 
 
 def record(interface, listener, seconds, seed=1, stop=ctrl_c, catalog=CATALOG,
-           rest=0.2):
+           rest=0.2, attack=None):
     """Run the program until stop(process), then listen for `rest` seconds.
     Returns its exit code, the frames as (time in us, ID, data), the lines of
     its log and its last output line."""
     log = f"/tmp/{time.monotonic_ns()}.csv"
-    process = subprocess.Popen([PROGRAM, catalog, interface, log, str(seed)],
-                               stdout=subprocess.PIPE, text=True)
+    cmd = [PROGRAM, catalog, interface, log, f"seed={seed}"]
+    if attack:
+        cmd.append(f"attack={attack}")
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
     frames = []
     end = time.monotonic() + seconds
     listener.settimeout(2)
@@ -205,6 +213,58 @@ def test_stopping(kind, interface, listener):
           time.monotonic() - before < 1, True)
 
 
+def fresh_interfaces(kind, names, bitrate=None):
+    """Start over with empty interfaces (and, for tvcan, a fresh module)."""
+    if kind == "tvcan":
+        subprocess.run(["rmmod", "tvcan"])
+        must("insmod", sys.argv[1], *([f"bitrate={bitrate}"] if bitrate else []))
+    for name in names:
+        subprocess.run(["ip", "link", "del", name])
+        must("ip", "link", "add", name, "type", kind)
+        must("ip", "link", "set", name, "up")
+
+
+def test_dos(kind):
+    """A denial-of-service flood of ID 000, labelled in the log."""
+    names = ["tvcan0", "tvcan1"] if kind == "tvcan" else ["vcan0"]
+    fresh_interfaces(kind, names, 500000 if kind == "tvcan" else None)
+    listener = open_listener(names[-1])
+
+    _, frames, rows, summary = record(names[0], listener, 3,
+                                      attack="dos:rate=2000,start=1,dur=1")
+    attack_frames = [f for f in frames if f[1] == 0x000]
+    attack_rows = [r for r in rows if r["label"] == "1"]
+    check(f"{kind}: attack frames are 000, class DoS, from the attacker",
+          (all(r["id"] == "0x000" and r["class"] == "DoS" and
+               r["source"] == "attacker" for r in attack_rows),
+           len(attack_rows) == len(attack_frames), attack_frames != []),
+          (True, True, True))
+    check(f"{kind}: normal frames keep label 0 and class Normal",
+          all((r["label"], r["class"]) == ("0", "Normal")
+              for r in rows if r["id"] != "0x000"), True)
+    print(f"     {len(attack_frames)} attack frames, {summary.split(': ', 1)[1]}")
+
+    if kind == "tvcan":
+        # tvcan counts how long the bus is busy: the flood must fill it. The
+        # attacker shares the interface with the ECUs, so normal frames still
+        # slip through the gaps -- the flood delays them, it does not block them.
+        def run(attack=None):
+            fresh_interfaces(kind, names, 500000)
+            listener = open_listener(names[-1])
+            t1, b1 = time.monotonic_ns(), busy_ns()
+            frames = record(names[0], listener, 2, attack=attack)[1]
+            t2, b2 = time.monotonic_ns(), busy_ns()
+            load = 100 * (b2 - b1) / (t2 - t1)
+            return load, len([f for f in frames if f[1] != 0x000])
+
+        idle, idle_n = run()
+        flood, flood_n = run("dos:rate=100000,start=0,dur=2")
+        check("tvcan: the DoS flood dominates the bus",
+              (flood > 75, flood > idle + 50), (True, True))
+        print(f"     bus load {idle:.0f}% idle vs {flood:.0f}% under the flood; "
+              f"normal frames through: {idle_n} vs {flood_n}")
+
+
 def test_full_queue():
     """A bus that is far too slow: drop frames, count them, and go on."""
     must("rmmod", "tvcan")
@@ -234,8 +294,13 @@ def main():
           (1, "Error: nocan0: No such device (os error 19)"))
     check("missing catalogue", error_of("nofile", "vcan0", "/tmp/a.csv"),
           (1, "Error: nofile: No such file or directory (os error 2)"))
-    check("bad seed", error_of(CATALOG, "vcan0", "/tmp/a.csv", "abc"),
+    check("bad seed", error_of(CATALOG, "vcan0", "/tmp/a.csv", "seed=abc"),
           (1, "Error: bad seed 'abc', use a whole number"))
+    check("unknown attack",
+          error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=spoof"),
+          (1, "Error: unknown attack 'spoof', only 'dos' so far"))
+    check("unknown option", error_of(CATALOG, "vcan0", "/tmp/a.csv", "huh=1"),
+          (1, "Error: unknown option 'huh=1', use seed=N or attack=SPEC"))
     must("ip", "link", "add", "vcan9", "type", "vcan")
     check("an existing file is not overwritten",
           (error_of(CATALOG, "vcan9", CATALOG)[0], open(CATALOG).read(2)),
@@ -243,9 +308,11 @@ def main():
     if len(sys.argv) > 1:
         must("insmod", sys.argv[1])
         test_sending("tvcan")
+        test_dos("tvcan")
         test_full_queue()
     else:
         test_sending("vcan")
+        test_dos("vcan")
     print("all passed" if not failures else f"{failures} FAILED")
     sys.exit(bool(failures))
 

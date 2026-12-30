@@ -10,6 +10,7 @@ use nix::errno::Errno;
 use nix::sys::signal::{SigSet, Signal};
 use socketcan::{CanFrame, CanSocket, EmbeddedFrame, Socket, StandardId};
 
+use crate::attack::Attack;
 use crate::catalog::Message;
 use crate::log::{Entry, Log};
 use crate::random::Random;
@@ -42,6 +43,7 @@ pub fn send_all(
     log: Log,
     messages: Vec<Message>,
     seed: u64,
+    attack: Option<Attack>,
 ) -> Result<(), String> {
     // Before starting threads: they inherit that these signals do not kill us.
     let signals = block_stop_signals().map_err(|e| format!("signals: {e}"))?;
@@ -65,6 +67,17 @@ pub fn send_all(
         stoppers.push(stopper);
         threads.push(thread::spawn(move || {
             if let Err(error) = run_ecu(&shared, ecu, &stopped) {
+                let _ = results.send(Err(error));
+            }
+        }));
+    }
+    if let Some(attack) = attack {
+        let shared = Arc::clone(&shared);
+        let results = results.clone();
+        let (stopper, stopped) = mpsc::channel();
+        stoppers.push(stopper);
+        threads.push(thread::spawn(move || {
+            if let Err(error) = run_attack(&shared, &attack, &stopped) {
                 let _ = results.send(Err(error));
             }
         }));
@@ -113,6 +126,22 @@ fn create_ecus(messages: Vec<Message>, seed: u64) -> Vec<Ecu> {
         .collect()
 }
 
+/// Whether a wait ended normally or because the stop channel was closed.
+enum Woke {
+    Timeout,
+    Stopped,
+}
+
+/// Sleeps until `target` after `start`. Ends early, returning Stopped, when the
+/// other end of `stopped` is dropped; nothing is ever sent through `stopped`.
+fn sleep_until(start: Instant, target: Duration, stopped: &Receiver<()>) -> Woke {
+    let wait = target.saturating_sub(start.elapsed());
+    match stopped.recv_timeout(wait) {
+        Err(RecvTimeoutError::Timeout) => Woke::Timeout,
+        _ => Woke::Stopped,
+    }
+}
+
 /// Sends one message until an error occurs or the other end of `stopped` is gone.
 fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), String> {
     let Message { id, len, .. } = ecu.message;
@@ -122,10 +151,8 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), 
         let frame = build_frame(id, len, &data).ok_or("impossible ID or length")?;
 
         // Wait for a point in time, not for a period: being late once does not
-        // delay all later frames. Nothing is ever sent to `stopped`, so this is
-        // a sleep that ends early when send_all() drops the other end.
-        let wait = time.saturating_sub(shared.start.elapsed());
-        if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+        // delay all later frames.
+        if let Woke::Stopped = sleep_until(shared.start, time, stopped) {
             return Ok(());
         }
 
@@ -146,8 +173,48 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), 
                 id,
                 len,
                 data,
+                attack: None,
             })
             .map_err(|e| format!("cannot write the log: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Sends the attack's frames during its time window. Only DoS so far: a flood of
+/// the highest-priority ID (0x000) with no data. The normal traffic goes on.
+fn run_attack(shared: &Shared, attack: &Attack, stopped: &Receiver<()>) -> Result<(), String> {
+    let frame = build_frame(0x000, 0, &[0; 8]).ok_or("cannot build the attack frame")?;
+    let class = attack.class();
+    let interval = Duration::from_secs_f64(1.0 / attack.rate_hz);
+    let end = attack.start + attack.duration;
+    let mut target = attack.start;
+
+    while shared.start.elapsed() < end {
+        if let Woke::Stopped = sleep_until(shared.start, target, stopped) {
+            return Ok(());
+        }
+        if shared.start.elapsed() >= end {
+            break;
+        }
+        let ready = shared.start.elapsed();
+        if send_frame(&shared.socket, &frame)? {
+            let sent = shared.start.elapsed();
+            shared.sent.fetch_add(1, Ordering::Relaxed);
+            shared
+                .log
+                .write(&Entry {
+                    sent,
+                    ready,
+                    id: 0x000,
+                    len: 0,
+                    data: [0; 8],
+                    attack: Some(class),
+                })
+                .map_err(|e| format!("cannot write the log: {e}"))?;
+        } else {
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        target += interval;
     }
     Ok(())
 }

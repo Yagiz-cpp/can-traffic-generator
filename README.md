@@ -9,11 +9,12 @@ to inject labelled attacks (DoS, fuzzing, spoofing, suspension, masquerade).
 
 ## Status
 
-**Early development.** So far, the program sends all messages of a catalogue
-periodically, with random data. There are no attacks yet.
+**Early development.** The program sends all messages of a catalogue
+periodically, with random data, and can add a denial-of-service attack. Other
+attacks are planned.
 
 ```sh
-cargo run -- examples/catalog.csv vcan0 run1.log 1234   # the seed is optional
+cargo run -- examples/catalog.csv vcan0 run1.log seed=1234   # the seed is optional
 ```
 
 The messages start at random times and are up to 1 % of their period early or
@@ -40,6 +41,22 @@ They need QEMU, [virtme-ng](https://github.com/arighi/virtme-ng) and Python 3:
 cargo test
 ./tests/run_vm.sh <kernel version>
 ```
+
+## A denial-of-service attack
+
+With `attack=dos`, an extra attacker floods the bus with the highest-priority ID
+(`000`), which wins every arbitration. On a `tvcan` bus this delays or blocks the
+normal messages; on plain `vcan`, which has no bus speed, it only adds frames.
+
+```sh
+cargo run -- examples/catalog.csv vcan0 run1.log attack=dos:rate=2000,start=1,dur=2
+```
+
+The attacker runs from `start` to `start + dur` seconds and then stops, while the
+normal traffic continues until Ctrl-C. Its frames are written to the log with
+`label` 1, `class` `DoS` and `attacker` as the source, so a detector can be
+checked against them. Keys: `rate` (frames per second), `start` and `dur`
+(seconds).
 
 ## License
 
