@@ -8,18 +8,22 @@ use std::time::Instant;
 use socketcan::{CanFrame, CanSocket, EmbeddedFrame, Socket, StandardId};
 
 use crate::catalog::Message;
+use crate::random::Random;
+use crate::schedule::Schedule;
 
 /// Sends all messages at the same time, each from its own thread. Runs until the
 /// first error in any of them.
-pub fn send_all(socket: CanSocket, messages: Vec<Message>) -> io::Result<()> {
+pub fn send_all(socket: CanSocket, messages: Vec<Message>, seed: u64) -> io::Result<()> {
     let socket = Arc::new(socket);
+    let schedules = plan(&messages, seed);
+    let start = Instant::now();
     let (results, first_result) = mpsc::channel();
 
-    for message in messages {
+    for (message, schedule) in messages.into_iter().zip(schedules) {
         let socket = Arc::clone(&socket);
         let results = results.clone();
         thread::spawn(move || {
-            let result = send_periodically(&socket, &message);
+            let result = send_on_schedule(&socket, &message, start, schedule);
             // This fails only if send_all() has already returned.
             let _ = results.send(result);
         });
@@ -30,18 +34,32 @@ pub fn send_all(socket: CanSocket, messages: Vec<Message>) -> io::Result<()> {
     first_result.recv().unwrap_or(Ok(()))
 }
 
+/// One schedule per message. Each gets a seed of its own: otherwise, messages
+/// with the same period would always be sent together.
+fn plan(messages: &[Message], seed: u64) -> Vec<Schedule> {
+    let mut seeds = Random::new(seed);
+    messages
+        .iter()
+        .map(|message| Schedule::new(message.period, seeds.next()))
+        .collect()
+}
+
 /// Sends one message until an error occurs. The data bytes are all 0 for now.
-fn send_periodically(socket: &CanSocket, message: &Message) -> io::Result<()> {
+fn send_on_schedule(
+    socket: &CanSocket,
+    message: &Message,
+    start: Instant,
+    schedule: Schedule,
+) -> io::Result<()> {
     let frame = build_frame(message).ok_or(io::ErrorKind::InvalidInput)?;
 
-    let mut next = Instant::now();
-    loop {
+    for time in schedule {
         // Wait for a point in time, not for a period: being late once does not
         // delay all later frames.
-        thread::sleep(next.saturating_duration_since(Instant::now()));
+        thread::sleep(time.saturating_sub(start.elapsed()));
         socket.write_frame(&frame)?;
-        next += message.period;
     }
+    Ok(())
 }
 
 /// None if the ID or the length is not possible in classical CAN.
@@ -62,6 +80,13 @@ mod tests {
             period: Duration::from_millis(10),
             len,
         }
+    }
+
+    #[test]
+    fn messages_with_the_same_period_are_not_sent_together() {
+        let messages = [message(0x100, 8), message(0x200, 8)];
+        let mut schedules = plan(&messages, 1);
+        assert_ne!(schedules[0].next(), schedules[1].next());
     }
 
     #[test]
