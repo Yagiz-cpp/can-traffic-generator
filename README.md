@@ -1,0 +1,32 @@
+# can-traffic-generator
+
+**Use this tool only on a virtual CAN bus or on your own test bench. Never
+connect it to a vehicle on the road.**
+
+A CAN traffic and attack generator for people who work on intrusion detection.
+The goal is to produce realistic periodic traffic from a message catalogue and
+to inject labelled attacks (DoS, fuzzing, spoofing, suspension, masquerade).
+
+## Status
+
+**Early development.** So far, the program sends only the first message of a
+catalogue, with data bytes that are all 0. There are no attacks yet.
+
+```sh
+cargo run -- examples/catalog.csv vcan0
+```
+
+It is written in Rust and will be checked against an older C implementation. The
+IDs and periods in `examples/` are made up.
+
+The tests send frames in a temporary virtual machine, never on this computer.
+They need QEMU, [virtme-ng](https://github.com/arighi/virtme-ng) and Python 3:
+
+```sh
+cargo test
+./tests/run_vm.sh <kernel version>
+```
+
+## License
+
+Not decided yet.

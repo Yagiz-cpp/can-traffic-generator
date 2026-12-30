@@ -1,0 +1,8 @@
+[package]
+name = "can-traffic-generator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+socketcan = { version = "4.0.0", default-features = false }
