@@ -1,5 +1,5 @@
 //! A labelled attack, sent alongside the normal traffic to test intrusion
-//! detection. Only a denial-of-service flood so far.
+//! detection: a denial-of-service flood, fuzzing, or spoofing so far.
 
 use std::time::Duration;
 
@@ -20,6 +20,14 @@ pub enum Kind {
     Dos,
     /// Sends frames with a random ID, length and data. `dlc` fixes the length.
     Fuzz { dlc: Option<u8> },
+    /// Sends frames with a real ID (`id`), as if from the ECU that owns it, but
+    /// with the attacker's own content. `data` is a fixed payload; without it
+    /// the first `len` bytes are random.
+    Spoof {
+        id: u32,
+        len: u8,
+        data: Option<[u8; 8]>,
+    },
 }
 
 impl Attack {
@@ -28,6 +36,7 @@ impl Attack {
         match &self.kind {
             Kind::Dos => "DoS",
             Kind::Fuzz { .. } => "Fuzzing",
+            Kind::Spoof { .. } => "Spoofing",
         }
     }
 }
@@ -48,12 +57,24 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
             duration: Duration::from_secs(2),
             rate_hz: 2000.0,
         },
+        "spoof" => Attack {
+            kind: Kind::Spoof {
+                id: 0,
+                len: 8,
+                data: None,
+            },
+            start: Duration::from_secs(1),
+            duration: Duration::from_secs(2),
+            rate_hz: 1000.0,
+        },
         other => {
             return Err(format!(
-                "unknown attack '{other}', only 'dos' and 'fuzz' so far"
+                "unknown attack '{other}', only 'dos', 'fuzz' and 'spoof' so far"
             ));
         }
     };
+    // A spoof must say which real ID it impersonates; there is no default.
+    let mut spoof_id_set = false;
     for option in options.split(',').filter(|o| !o.is_empty()) {
         let (key, value) = option
             .split_once('=')
@@ -66,11 +87,37 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
                 Kind::Fuzz { dlc } => *dlc = Some(parse_dlc(value)?),
                 _ => return Err("dlc is only for the fuzz attack".to_string()),
             },
+            "id" => match &mut attack.kind {
+                Kind::Spoof { id, .. } => {
+                    *id = parse_id(value)?;
+                    spoof_id_set = true;
+                }
+                _ => return Err("id is only for the spoof attack".to_string()),
+            },
+            "data" => match &mut attack.kind {
+                Kind::Spoof { len, data, .. } => {
+                    let (n, bytes) = parse_data(value)?;
+                    *len = n;
+                    *data = Some(bytes);
+                }
+                _ => return Err("data is only for the spoof attack".to_string()),
+            },
+            "len" => match &mut attack.kind {
+                // data already fixes the length, so the two cannot disagree.
+                Kind::Spoof { data: Some(_), .. } => {
+                    return Err("len and data cannot be used together".to_string());
+                }
+                Kind::Spoof { len, .. } => *len = parse_dlc(value)?,
+                _ => return Err("len is only for the spoof attack".to_string()),
+            },
             _ => return Err(format!("unknown attack option '{key}'")),
         }
     }
     if attack.rate_hz <= 0.0 {
         return Err("rate must be greater than 0".to_string());
+    }
+    if matches!(attack.kind, Kind::Spoof { .. }) && !spoof_id_set {
+        return Err("spoof needs a target id, e.g. spoof:id=0x100".to_string());
     }
     Ok(attack)
 }
@@ -87,6 +134,35 @@ fn parse_dlc(text: &str) -> Result<u8, String> {
         Ok(dlc) if dlc <= 8 => Ok(dlc),
         _ => Err(format!("bad dlc '{text}', use 0 to 8")),
     }
+}
+
+/// A standard CAN ID, in hex ("0x100" or "100") or decimal.
+fn parse_id(text: &str) -> Result<u32, String> {
+    let id = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    match id {
+        Ok(id) if id <= 0x7FF => Ok(id),
+        _ => Err(format!("bad id '{text}', use 0 to 0x7FF")),
+    }
+}
+
+/// A fixed payload as hex bytes, like "00ff1a". Returns its length and the bytes.
+fn parse_data(text: &str) -> Result<(u8, [u8; 8]), String> {
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    let bad = || format!("bad data '{text}', use 1 to 8 hex bytes like 00ff1a");
+    if hex.is_empty() || hex.len() % 2 != 0 || hex.len() > 16 {
+        return Err(bad());
+    }
+    let mut data = [0; 8];
+    for (byte, pair) in data.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).map_err(|_| bad())?;
+    }
+    Ok((hex.len() as u8 / 2, data))
 }
 
 fn parse_seconds(text: &str, name: &str) -> Result<Duration, String> {
@@ -132,11 +208,41 @@ mod tests {
     }
 
     #[test]
+    fn spoof_needs_an_id_and_can_fix_its_data() {
+        assert_eq!(
+            parse("spoof:id=0x100").unwrap().kind,
+            Kind::Spoof {
+                id: 0x100,
+                len: 8,
+                data: None
+            }
+        );
+        assert_eq!(parse("spoof:id=256").unwrap().class(), "Spoofing");
+        // data fixes both the content and the length
+        assert_eq!(
+            parse("spoof:id=0x7ff,data=deadbeef").unwrap().kind,
+            Kind::Spoof {
+                id: 0x7FF,
+                len: 4,
+                data: Some([0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0])
+            }
+        );
+        assert_eq!(
+            parse("spoof:id=1,len=2").unwrap().kind,
+            Kind::Spoof {
+                id: 1,
+                len: 2,
+                data: None
+            }
+        );
+    }
+
+    #[test]
     fn mistakes_are_reported() {
         for (spec, error) in [
             (
-                "spoof",
-                "unknown attack 'spoof', only 'dos' and 'fuzz' so far",
+                "replay",
+                "unknown attack 'replay', only 'dos', 'fuzz' and 'spoof' so far",
             ),
             ("fuzz:dlc=9", "bad dlc '9', use 0 to 8"),
             ("dos:dlc=2", "dlc is only for the fuzz attack"),
@@ -145,6 +251,20 @@ mod tests {
             ("dos:rate=x", "bad rate 'x'"),
             ("dos:start=-1", "start must not be negative"),
             ("dos:foo=1", "unknown attack option 'foo'"),
+            ("spoof", "spoof needs a target id, e.g. spoof:id=0x100"),
+            ("spoof:id=0x800", "bad id '0x800', use 0 to 0x7FF"),
+            ("spoof:id=xyz", "bad id 'xyz', use 0 to 0x7FF"),
+            ("dos:id=1", "id is only for the spoof attack"),
+            ("dos:data=00", "data is only for the spoof attack"),
+            ("dos:len=2", "len is only for the spoof attack"),
+            (
+                "spoof:id=1,data=0,len=2",
+                "bad data '0', use 1 to 8 hex bytes like 00ff1a",
+            ),
+            (
+                "spoof:id=1,data=deadbeef,len=2",
+                "len and data cannot be used together",
+            ),
         ] {
             assert_eq!(parse(spec), Err(error.to_string()));
         }

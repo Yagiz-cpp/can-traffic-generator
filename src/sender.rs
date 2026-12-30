@@ -181,8 +181,9 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), 
     Ok(())
 }
 
-/// Sends the attack's frames during its time window. Only DoS so far: a flood of
-/// the highest-priority ID (0x000) with no data. The normal traffic goes on.
+/// Sends the attack's frames during its time window. The normal traffic goes on
+/// the whole time; each attack frame is logged with its class and the attacker
+/// as its source.
 fn run_attack(
     shared: &Shared,
     attack: &Attack,
@@ -237,6 +238,10 @@ fn attack_payload(kind: &Kind, random: &mut Random) -> (u32, u8, [u8; 8]) {
             let id = random.below(0x800) as u32;
             let len = dlc.unwrap_or_else(|| random.below(9) as u8);
             (id, len, random_data(random, len))
+        }
+        // Spoofing: a real ID, with a fixed payload or, without one, random data.
+        Kind::Spoof { id, len, data } => {
+            (id, len, data.unwrap_or_else(|| random_data(random, len)))
         }
     }
 }
@@ -322,6 +327,35 @@ mod tests {
         assert_ne!(fuzz(1), fuzz(2));
         let (_, len, _) = attack_payload(&Kind::Fuzz { dlc: Some(3) }, &mut Random::new(9));
         assert_eq!(len, 3);
+    }
+
+    #[test]
+    fn spoof_keeps_the_id_and_can_fix_or_randomise_the_data() {
+        // A fixed payload is sent exactly, every time.
+        let fixed = Kind::Spoof {
+            id: 0x100,
+            len: 2,
+            data: Some([0xAB, 0xCD, 0, 0, 0, 0, 0, 0]),
+        };
+        assert_eq!(
+            attack_payload(&fixed, &mut Random::new(1)),
+            (0x100, 2, [0xAB, 0xCD, 0, 0, 0, 0, 0, 0])
+        );
+        // Without a payload the ID stays, but the data is random and seeded.
+        let random = || {
+            attack_payload(
+                &Kind::Spoof {
+                    id: 0x100,
+                    len: 4,
+                    data: None,
+                },
+                &mut Random::new(1),
+            )
+        };
+        let (id, len, data) = random();
+        assert_eq!((id, len), (0x100, 4));
+        assert_eq!(random(), (id, len, data));
+        assert_ne!(data, [0; 8]);
     }
 
     #[test]

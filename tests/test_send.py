@@ -297,6 +297,29 @@ def test_fuzz(kind):
         check("vcan: other seed, other fuzz frames", same != other, True)
 
 
+def test_spoof(kind):
+    """Spoofing: a real ID from the attacker, labelled Spoofing in the log."""
+    names = ["tvcan0", "tvcan1"] if kind == "tvcan" else ["vcan0"]
+    fresh_interfaces(kind, names, 500000 if kind == "tvcan" else None)
+    listener = open_listener(names[-1])
+    _, _, rows, _ = record(names[0], listener, 3, seed=2,
+                           attack="spoof:id=0x100,data=deadbeef,"
+                                  "rate=1000,start=1,dur=1")
+    spoof = [r for r in rows if r["label"] == "1"]
+    payload = ["DE", "AD", "BE", "EF", "00", "00", "00", "00"]
+    check(f"{kind}: spoof frames are 100, Spoofing, with the fixed payload",
+          (all(r["id"] == "0x100" and r["class"] == "Spoofing" and
+               r["source"] == "attacker" and int(r["len"]) == 4 and
+               [r[f"d{i}"] for i in range(8)] == payload for r in spoof),
+           len(spoof) > 500), (True, True))
+    # the same ID 100 is also sent by its real ECU, with label 0
+    real = [r for r in rows if r["id"] == "0x100" and r["label"] == "0"]
+    check(f"{kind}: ID 100 also comes from its ECU, labelled Normal",
+          (len(real) > 0, all(r["class"] == "Normal" for r in real)),
+          (True, True))
+    print(f"     {len(spoof)} spoof frames of 100, {len(real)} real 100 frames")
+
+
 def test_full_queue():
     """A bus that is far too slow: drop frames, count them, and go on."""
     must("rmmod", "tvcan")
@@ -329,11 +352,15 @@ def main():
     check("bad seed", error_of(CATALOG, "vcan0", "/tmp/a.csv", "seed=abc"),
           (1, "Error: bad seed 'abc', use a whole number"))
     check("unknown attack",
-          error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=spoof"),
-          (1, "Error: unknown attack 'spoof', only 'dos' and 'fuzz' so far"))
+          error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=replay"),
+          (1, "Error: unknown attack 'replay', only 'dos', 'fuzz' and 'spoof' "
+              "so far"))
     check("dlc only for fuzz",
           error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=dos:dlc=2"),
           (1, "Error: dlc is only for the fuzz attack"))
+    check("spoof needs an id",
+          error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=spoof"),
+          (1, "Error: spoof needs a target id, e.g. spoof:id=0x100"))
     check("unknown option", error_of(CATALOG, "vcan0", "/tmp/a.csv", "huh=1"),
           (1, "Error: unknown option 'huh=1', use seed=N or attack=SPEC"))
     must("ip", "link", "add", "vcan9", "type", "vcan")
@@ -345,11 +372,13 @@ def main():
         test_sending("tvcan")
         test_dos("tvcan")
         test_fuzz("tvcan")
+        test_spoof("tvcan")
         test_full_queue()
     else:
         test_sending("vcan")
         test_dos("vcan")
         test_fuzz("vcan")
+        test_spoof("vcan")
     print("all passed" if not failures else f"{failures} FAILED")
     sys.exit(bool(failures))
 
