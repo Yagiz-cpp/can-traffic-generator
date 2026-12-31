@@ -93,4 +93,4 @@ cargo run -- examples/catalog.csv vcan0 run1.log attack=masq:id=0x100,data=deadb
 
 ## License
 
-Not decided yet.
+GPL-3.0-or-later. See [LICENSE](LICENSE).
