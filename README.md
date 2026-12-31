@@ -31,8 +31,10 @@ If the queue of the interface is full because the bus is too busy, the program
 tries again for a moment. Then it drops the frame, does not log it, and counts it
 in the summary at the end.
 
-It is written in Rust and will be checked against an older C implementation. The
-IDs and periods in `examples/` are made up.
+It is written in Rust. Its traffic and attacks have been checked against an older
+C implementation on a virtual bus: not byte for byte, because the two use
+different random-number generators, but the same IDs, rates, lengths and attack
+behaviour. The IDs and periods in `examples/` are made up.
 
 The tests send frames in a temporary virtual machine, never on this computer.
 They need QEMU, [virtme-ng](https://github.com/arighi/virtme-ng) and Python 3:
