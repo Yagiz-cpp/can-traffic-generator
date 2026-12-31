@@ -50,23 +50,27 @@ pub fn send_all(
     // Before starting threads: they inherit that these signals do not kill us.
     let signals = block_stop_signals().map_err(|e| format!("signals: {e}"))?;
 
-    // A masquerade silences the ECU that owns the target ID and copies its
-    // period and length, so the attacker can take its place unnoticed.
+    // Masquerade and suspension both silence the ECU that owns the target ID.
+    // A masquerade also copies its period and length to take its place.
     let mut silence = None;
     let mut masq_target = None;
-    if let Some(Attack {
-        kind: Kind::Masquerade { id, .. },
-        start,
-        duration,
-        ..
-    }) = &attack
-    {
-        let message = messages
-            .iter()
-            .find(|m| m.id == *id)
-            .ok_or_else(|| format!("masquerade id {id:#05x} is not in the catalogue"))?;
-        silence = Some((*id, *start, *start + *duration));
-        masq_target = Some((message.period, message.len));
+    if let Some(attack) = &attack {
+        let target = match attack.kind {
+            Kind::Masquerade { id, .. } | Kind::Suspend { id } => Some(id),
+            _ => None,
+        };
+        if let Some(id) = target {
+            let message = messages.iter().find(|m| m.id == id).ok_or_else(|| {
+                format!(
+                    "{} id {id:#05x} is not in the catalogue",
+                    attack.class().to_lowercase()
+                )
+            })?;
+            silence = Some((id, attack.start, attack.start + attack.duration));
+            if matches!(attack.kind, Kind::Masquerade { .. }) {
+                masq_target = Some((message.period, message.len));
+            }
+        }
     }
 
     let shared = Arc::new(Shared {
@@ -226,6 +230,12 @@ fn run_attack(
     masq_target: Option<(Duration, u8)>,
     stopped: &Receiver<()>,
 ) -> Result<(), String> {
+    // Suspension sends nothing: the target ECU is silenced by its own time
+    // window (set in create_ecus), so the attacker thread has no work to do.
+    if let Kind::Suspend { .. } = attack.kind {
+        return Ok(());
+    }
+
     let class = attack.class();
     let mut random = Random::new(seed);
     // With no rate, a masquerade sends at the silenced ECU's own period.
@@ -293,6 +303,8 @@ fn attack_payload(kind: &Kind, masq_len: u8, random: &mut Random) -> (u32, u8, [
             data: Some((len, bytes)),
         } => (id, len, bytes),
         Kind::Masquerade { id, data: None } => (id, masq_len, random_data(random, masq_len)),
+        // Suspension sends no frames, so run_attack returns before reaching here.
+        Kind::Suspend { .. } => unreachable!("suspension sends no frames"),
     }
 }
 

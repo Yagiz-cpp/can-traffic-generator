@@ -1,5 +1,6 @@
 //! A labelled attack, sent alongside the normal traffic to test intrusion
-//! detection: a denial-of-service flood, fuzzing, spoofing, or masquerade so far.
+//! detection: a denial-of-service flood, fuzzing, spoofing, masquerade, or
+//! suspension so far.
 
 use std::time::Duration;
 
@@ -36,6 +37,9 @@ pub enum Kind {
         id: u32,
         data: Option<(u8, [u8; 8])>,
     },
+    /// Silences the ECU that owns `id` while the attack runs, and sends nothing
+    /// itself. The attack is the absence of that ID, not an extra frame.
+    Suspend { id: u32 },
 }
 
 impl Attack {
@@ -46,6 +50,7 @@ impl Attack {
             Kind::Fuzz { .. } => "Fuzzing",
             Kind::Spoof { .. } => "Spoofing",
             Kind::Masquerade { .. } => "Masquerade",
+            Kind::Suspend { .. } => "Suspension",
         }
     }
 }
@@ -83,9 +88,15 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
             // 0 means: send at the target ECU's own period (set `rate` to override).
             rate_hz: 0.0,
         },
+        "susp" | "suspension" => Attack {
+            kind: Kind::Suspend { id: 0 },
+            start: Duration::from_secs(1),
+            duration: Duration::from_secs(2),
+            rate_hz: 0.0, // suspension sends nothing, so the rate is unused
+        },
         other => {
             return Err(format!(
-                "unknown attack '{other}', only 'dos', 'fuzz', 'spoof' and 'masq' so far"
+                "unknown attack '{other}', only 'dos', 'fuzz', 'spoof', 'masq' and 'susp' so far"
             ));
         }
     };
@@ -106,12 +117,14 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
             "id" => {
                 let parsed = parse_id(value)?;
                 match &mut attack.kind {
-                    Kind::Spoof { id, .. } | Kind::Masquerade { id, .. } => {
+                    Kind::Spoof { id, .. } | Kind::Masquerade { id, .. } | Kind::Suspend { id } => {
                         *id = parsed;
                         id_set = true;
                     }
                     _ => {
-                        return Err("id is only for the spoof and masquerade attacks".to_string());
+                        return Err("id is only for the spoof, masquerade and \
+                                    suspension attacks"
+                            .to_string());
                     }
                 }
             }
@@ -140,8 +153,11 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
     if attack.rate_hz < 0.0 {
         return Err("rate must not be negative".to_string());
     }
-    // Every attack but masquerade needs a rate; masquerade may borrow the period.
-    if attack.rate_hz == 0.0 && !matches!(attack.kind, Kind::Masquerade { .. }) {
+    // DoS, fuzzing and spoofing need a rate; masquerade and suspension do not
+    // (masquerade borrows the ECU's period, suspension sends nothing at all).
+    if attack.rate_hz == 0.0
+        && !matches!(attack.kind, Kind::Masquerade { .. } | Kind::Suspend { .. })
+    {
         return Err("rate must be greater than 0".to_string());
     }
     match (&attack.kind, id_set) {
@@ -150,6 +166,9 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
         }
         (Kind::Masquerade { .. }, false) => {
             return Err("masquerade needs a target id, e.g. masq:id=0x100".to_string());
+        }
+        (Kind::Suspend { .. }, false) => {
+            return Err("suspension needs a target id, e.g. susp:id=0x100".to_string());
         }
         _ => {}
     }
@@ -296,11 +315,24 @@ mod tests {
     }
 
     #[test]
+    fn suspension_needs_only_an_id() {
+        let attack = parse("susp:id=0x200").unwrap();
+        assert_eq!(attack.kind, Kind::Suspend { id: 0x200 });
+        assert_eq!(attack.class(), "Suspension");
+        assert_eq!(attack.rate_hz, 0.0);
+        // "suspension" is accepted as well
+        assert_eq!(
+            parse("suspension:id=1").unwrap().kind,
+            Kind::Suspend { id: 1 }
+        );
+    }
+
+    #[test]
     fn mistakes_are_reported() {
         for (spec, error) in [
             (
                 "replay",
-                "unknown attack 'replay', only 'dos', 'fuzz', 'spoof' and 'masq' so far",
+                "unknown attack 'replay', only 'dos', 'fuzz', 'spoof', 'masq' and 'susp' so far",
             ),
             ("fuzz:dlc=9", "bad dlc '9', use 0 to 8"),
             ("dos:dlc=2", "dlc is only for the fuzz attack"),
@@ -314,7 +346,7 @@ mod tests {
             ("spoof:id=xyz", "bad id 'xyz', use 0 to 0x7FF"),
             (
                 "dos:id=1",
-                "id is only for the spoof and masquerade attacks",
+                "id is only for the spoof, masquerade and suspension attacks",
             ),
             (
                 "dos:data=00",
@@ -332,6 +364,11 @@ mod tests {
             ("masq", "masquerade needs a target id, e.g. masq:id=0x100"),
             ("masq:id=1,rate=-5", "rate must not be negative"),
             ("masq:id=1,len=2", "len is only for the spoof attack"),
+            ("susp", "suspension needs a target id, e.g. susp:id=0x100"),
+            (
+                "susp:id=1,data=00",
+                "data is only for the spoof and masquerade attacks",
+            ),
         ] {
             assert_eq!(parse(spec), Err(error.to_string()));
         }

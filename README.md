@@ -11,7 +11,7 @@ to inject labelled attacks (DoS, fuzzing, spoofing, suspension, masquerade).
 
 **Early development.** The program sends all messages of a catalogue
 periodically, with random data, and can add a denial-of-service, fuzzing,
-spoofing or masquerade attack. More attacks are planned.
+spoofing, masquerade or suspension attack. More attacks are planned.
 
 ```sh
 cargo run -- examples/catalog.csv vcan0 run1.log seed=1234   # the seed is optional
@@ -89,6 +89,16 @@ the period. Its frames are logged with `class` `Masquerade`.
 
 ```sh
 cargo run -- examples/catalog.csv vcan0 run1.log attack=masq:id=0x100,data=deadbeef
+```
+
+**Suspension** (`attack=susp:id=...`) silences the ECU that owns the ID while the
+attack runs and sends nothing itself: the attack is the *absence* of that ID, not
+an extra frame. It is a masquerade with no injection, and it tests whether a
+detector notices a message that simply stops. `id` must be in the catalogue. The
+log gains no attack rows; the sign is the gap in that ID during the window.
+
+```sh
+cargo run -- examples/catalog.csv vcan0 run1.log attack=susp:id=0x100,start=1,dur=2
 ```
 
 ## License
