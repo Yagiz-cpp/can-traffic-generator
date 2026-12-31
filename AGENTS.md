@@ -35,8 +35,9 @@ All source is in [`src/`](src/); each file has a module comment.
 
 | File | Responsibility |
 |---|---|
-| `main.rs` | CLI parsing (`<catalog> <interface> <log> [seed=N] [attack=SPEC]`) and wiring |
+| `main.rs` | CLI parsing (`<catalog> <interface> <log> [seed=N] [profile=FILE] [attack=SPEC]`) and wiring |
 | `catalog.rs` | Parse the catalogue CSV into `Message { id, period, len }` |
+| `profile.rs` | Parse the optional payload profile: per ID, which bytes are fixed or random |
 | `schedule.rs` | Per-message send times: random start phase + ±1 % non-accumulating jitter |
 | `random.rs` | `Random`, a seeded SplitMix64 PRNG (reproducible, not for security) |
 | `attack.rs` | The `Attack`/`Kind` types and `parse` for an attack spec |

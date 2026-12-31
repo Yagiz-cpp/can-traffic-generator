@@ -13,6 +13,7 @@ use socketcan::{CanFrame, CanSocket, EmbeddedFrame, Socket, StandardId};
 use crate::attack::{Attack, Kind};
 use crate::catalog::Message;
 use crate::log::{Entry, Log};
+use crate::profile::{Byte, Profile};
 use crate::random::Random;
 use crate::schedule::Schedule;
 
@@ -34,6 +35,8 @@ struct Ecu {
     message: Message,
     schedule: Schedule,
     data: Random,
+    /// Which data bytes are fixed and which are random (all random by default).
+    template: [Byte; 8],
     /// If set, a masquerade silences this ECU between these two times.
     silent: Option<(Duration, Duration)>,
 }
@@ -45,6 +48,7 @@ pub fn send_all(
     log: Log,
     messages: Vec<Message>,
     seed: u64,
+    profile: &Profile,
     attack: Option<Attack>,
 ) -> Result<(), String> {
     // Before starting threads: they inherit that these signals do not kill us.
@@ -86,7 +90,7 @@ pub fn send_all(
     let mut stoppers = Vec::new();
 
     let mut seeds = Random::new(seed);
-    for ecu in create_ecus(messages, &mut seeds, silence) {
+    for ecu in create_ecus(messages, &mut seeds, silence, profile) {
         let shared = Arc::clone(&shared);
         let results = results.clone();
         let (stopper, stopped) = mpsc::channel();
@@ -145,12 +149,14 @@ fn create_ecus(
     messages: Vec<Message>,
     seeds: &mut Random,
     silence: Option<(u32, Duration, Duration)>,
+    profile: &Profile,
 ) -> Vec<Ecu> {
     messages
         .into_iter()
         .map(|message| Ecu {
             schedule: Schedule::new(message.period, seeds.next()),
             data: Random::new(seeds.next()),
+            template: profile.template(message.id),
             // Only the targeted ECU is silenced, and only in the attack window.
             silent: silence.and_then(|(id, start, end)| (id == message.id).then_some((start, end))),
             message,
@@ -179,7 +185,7 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), 
     let Message { id, len, .. } = ecu.message;
 
     for time in ecu.schedule {
-        let data = random_data(&mut ecu.data, len);
+        let data = fill_data(&ecu.template, &mut ecu.data, len);
         let frame = build_frame(id, len, &data).ok_or("impossible ID or length")?;
 
         // Wait for a point in time, not for a period: being late once does not
@@ -323,11 +329,26 @@ fn send_frame(socket: &CanSocket, frame: &CanFrame) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Random values in the first `len` bytes, 0 in the others.
+/// Random values in the first `len` bytes, 0 in the others. Used by the attacker,
+/// which does not follow a payload profile.
 fn random_data(random: &mut Random, len: u8) -> [u8; 8] {
     let mut data = [0; 8];
     for byte in data.iter_mut().take(len.into()) {
         *byte = random.below(256) as u8;
+    }
+    data
+}
+
+/// One frame's data from a payload template: a fixed byte stays, a random byte is
+/// re-rolled. Only the first `len` bytes are used; the rest stay 0. With an
+/// all-random template this draws exactly like `random_data`.
+fn fill_data(template: &[Byte; 8], random: &mut Random, len: u8) -> [u8; 8] {
+    let mut data = [0; 8];
+    for (byte, slot) in data.iter_mut().zip(template).take(len.into()) {
+        *byte = match *slot {
+            Byte::Fixed(value) => value,
+            Byte::Random => random.below(256) as u8,
+        };
     }
     data
 }
@@ -352,6 +373,7 @@ mod tests {
             vec![message(0x100), message(0x200)],
             &mut Random::new(seed),
             None,
+            &Profile::default(),
         )
     }
 
@@ -367,9 +389,39 @@ mod tests {
             vec![message(0x100), message(0x200)],
             &mut Random::new(1),
             Some((0x100, window.0, window.1)),
+            &Profile::default(),
         );
         assert_eq!(ecus[0].silent, Some(window));
         assert_eq!(ecus[1].silent, None);
+    }
+
+    #[test]
+    fn fill_data_keeps_fixed_bytes_and_rolls_random_ones() {
+        let template = [
+            Byte::Fixed(0xAB),
+            Byte::Random,
+            Byte::Fixed(0),
+            Byte::Random,
+            Byte::Random,
+            Byte::Random,
+            Byte::Random,
+            Byte::Fixed(0xCD),
+        ];
+        let mut random = Random::new(1);
+        let a = fill_data(&template, &mut random, 8);
+        let b = fill_data(&template, &mut random, 8);
+        // fixed bytes are the same every frame; at least one random byte differs
+        assert_eq!((a[0], a[2], a[7]), (0xAB, 0, 0xCD));
+        assert_eq!((a[0], a[2], a[7]), (b[0], b[2], b[7]));
+        assert_ne!(a, b);
+        // an all-random template draws exactly like random_data (reproducible)
+        let all_random = [Byte::Random; 8];
+        assert_eq!(
+            fill_data(&all_random, &mut Random::new(7), 5),
+            random_data(&mut Random::new(7), 5)
+        );
+        // bytes past len stay 0
+        assert_eq!(fill_data(&template, &mut Random::new(1), 1)[1..], [0; 7]);
     }
 
     #[test]

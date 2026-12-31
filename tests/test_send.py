@@ -60,12 +60,14 @@ def ctrl_c(process):
 
 
 def record(interface, listener, seconds, seed=1, stop=ctrl_c, catalog=CATALOG,
-           rest=0.2, attack=None):
+           rest=0.2, attack=None, profile=None):
     """Run the program until stop(process), then listen for `rest` seconds.
     Returns its exit code, the frames as (time in us, ID, data), the lines of
     its log and its last output line."""
     log = f"/tmp/{time.monotonic_ns()}.csv"
     cmd = [PROGRAM, catalog, interface, log, f"seed={seed}"]
+    if profile:
+        cmd.append(f"profile={profile}")
     if attack:
         cmd.append(f"attack={attack}")
     process = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
@@ -386,6 +388,33 @@ def test_susp(kind):
           "no attack rows")
 
 
+def test_profile(kind):
+    """A payload profile fixes some data bytes and leaves the rest random."""
+    names = ["tvcan0", "tvcan1"] if kind == "tvcan" else ["vcan0"]
+    fresh_interfaces(kind, names, 500000 if kind == "tvcan" else None)
+    listener = open_listener(names[-1])
+    _, _, rows, _ = record(names[0], listener, 3, seed=2,
+                           profile="examples/profile.csv")
+
+    def bytes_of(can_id):
+        return [tuple(r[f"d{i}"] for i in range(8)) for r in rows
+                if r["id"] == can_id and r["label"] == "0"]
+    b100, b200, b400 = bytes_of("0x100"), bytes_of("0x200"), bytes_of("0x400")
+    # 0x100: d0 fixed 00, d7 fixed 01, the middle bytes vary
+    check(f"{kind}: profile fixes 0x100's first and last byte",
+          (all(b[0] == "00" and b[7] == "01" for b in b100),
+           len({b[1] for b in b100}) > 1), (True, True))
+    # 0x200: every byte fixed, so all frames are identical
+    check(f"{kind}: profile fixes every byte of 0x200",
+          len(set(b200)) == 1 and b200[0] ==
+          ("AA", "BB", "CC", "DD", "EE", "FF", "00", "11"), True)
+    # 0x400 is not in the profile, so its data stays random
+    check(f"{kind}: an ID without a profile stays random",
+          len({b[0] for b in b400}) > 1, True)
+    print(f"     0x100 {len(b100)} frames, 0x200 {len(b200)} (all equal: "
+          f"{len(set(b200)) == 1}), 0x400 {len(b400)}")
+
+
 def test_full_queue():
     """A bus that is far too slow: drop frames, count them, and go on."""
     must("rmmod", "tvcan")
@@ -428,7 +457,8 @@ def main():
           error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=spoof"),
           (1, "Error: spoof needs a target id, e.g. spoof:id=0x100"))
     check("unknown option", error_of(CATALOG, "vcan0", "/tmp/a.csv", "huh=1"),
-          (1, "Error: unknown option 'huh=1', use seed=N or attack=SPEC"))
+          (1, "Error: unknown option 'huh=1', use seed=N, profile=FILE or "
+              "attack=SPEC"))
     must("ip", "link", "add", "vcan9", "type", "vcan")
     check("an existing file is not overwritten",
           (error_of(CATALOG, "vcan9", CATALOG)[0], open(CATALOG).read(2)),
@@ -441,6 +471,7 @@ def main():
         test_spoof("tvcan")
         test_masq("tvcan")
         test_susp("tvcan")
+        test_profile("tvcan")
         test_full_queue()
     else:
         test_sending("vcan")
@@ -449,6 +480,7 @@ def main():
         test_spoof("vcan")
         test_masq("vcan")
         test_susp("vcan")
+        test_profile("vcan")
     print("all passed" if not failures else f"{failures} FAILED")
     sys.exit(bool(failures))
 

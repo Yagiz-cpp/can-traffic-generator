@@ -45,6 +45,22 @@ cargo test
 ./tests/run_vm.sh <kernel version>
 ```
 
+## Payload profile
+
+By default every data byte of every message is random. A payload profile lets
+you fix some bytes instead, so the normal traffic looks less uniform. Pass it
+with `profile=FILE`:
+
+```sh
+cargo run -- examples/catalog.csv vcan0 run1.log profile=examples/profile.csv
+```
+
+The file is a CSV: an `id_hex` column and up to 8 byte columns. Each byte cell is
+a hex value (fixed on every frame), `R` (random), or empty (also random). Bytes
+past a message's length are ignored, and any ID not listed stays fully random.
+See [`examples/profile.csv`](examples/profile.csv). The attacker does not follow
+the profile.
+
 ## Attacks
 
 An attack runs alongside the normal traffic, from `start` to `start + dur`

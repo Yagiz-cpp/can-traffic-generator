@@ -77,6 +77,14 @@ This is also why the cross-check with the C reference is *structural*, not byte
 for byte: the C version uses glibc `rand_r`, a different PRNG, so the exact bytes
 and fuzz IDs differ even though the shape of the traffic matches (see below).
 
+By default every data byte is random. An optional **payload profile** can fix
+some bytes per ID instead (see [File formats](#payload-profile-optional)):
+`create_ecus` gives each ECU a template of 8 `Byte`s (`Fixed(v)` or `Random`),
+and `fill_data` builds each frame from it, drawing a random byte only where the
+template says `Random`. An all-random template draws exactly like the old
+`random_data`, so a run without a profile is unchanged. The attacker does not use
+a profile.
+
 ## Sending and backpressure
 
 `send_frame` writes one frame and treats a full transmit queue (`ENOBUFS`) as
@@ -136,6 +144,14 @@ and is skipped. Columns, comma-separated:
 | 6 | `dlc` | yes | data length, 0–8 |
 
 See [`examples/catalog.csv`](../examples/catalog.csv) for a made-up example.
+
+### Payload profile (optional)
+
+A CSV read by [`src/profile.rs`](../src/profile.rs), passed with `profile=FILE`.
+The first line is a header. Each later line is an `id_hex` and up to 8 byte
+cells; each cell is a hex value (fixed on every frame), `R`/`r` (random), or
+empty (random). Cells past the message's length are ignored, and an ID that is
+not listed is all-random. See [`examples/profile.csv`](../examples/profile.csv).
 
 ### Log (output)
 

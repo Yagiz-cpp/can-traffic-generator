@@ -1,6 +1,7 @@
 mod attack;
 mod catalog;
 mod log;
+mod profile;
 mod random;
 mod schedule;
 mod sender;
@@ -10,13 +11,14 @@ use std::process::ExitCode;
 use socketcan::{CanSocket, Socket};
 
 use crate::log::Log;
+use crate::profile::Profile;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let [_, catalog, interface, log, options @ ..] = args.as_slice() else {
         eprintln!(
             "usage: can-traffic-generator <catalog.csv> <CAN interface> <new log file> \
-             [seed=N] [attack=SPEC]"
+             [seed=N] [profile=FILE] [attack=SPEC]"
         );
         return ExitCode::FAILURE;
     };
@@ -36,6 +38,7 @@ fn run(
     options: &[String],
 ) -> Result<(), String> {
     let mut seed = 1;
+    let mut profile = Profile::default();
     let mut attack = None;
     for option in options {
         match option.split_once('=') {
@@ -44,10 +47,14 @@ fn run(
                     .parse()
                     .map_err(|_| format!("bad seed '{value}', use a whole number"))?;
             }
+            Some(("profile", path)) => {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                profile = profile::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+            }
             Some(("attack", value)) => attack = Some(attack::parse(value)?),
             _ => {
                 return Err(format!(
-                    "unknown option '{option}', use seed=N or attack=SPEC"
+                    "unknown option '{option}', use seed=N, profile=FILE or attack=SPEC"
                 ));
             }
         }
@@ -70,5 +77,5 @@ fn run(
             attack.class()
         ),
     }
-    sender::send_all(socket, log, messages, seed, attack)
+    sender::send_all(socket, log, messages, seed, &profile, attack)
 }
