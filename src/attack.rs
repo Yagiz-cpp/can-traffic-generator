@@ -1,5 +1,5 @@
 //! A labelled attack, sent alongside the normal traffic to test intrusion
-//! detection: a denial-of-service flood, fuzzing, or spoofing so far.
+//! detection: a denial-of-service flood, fuzzing, spoofing, or masquerade so far.
 
 use std::time::Duration;
 
@@ -28,6 +28,14 @@ pub enum Kind {
         len: u8,
         data: Option<[u8; 8]>,
     },
+    /// Silences the ECU that owns `id` while the attack runs and sends that ID in
+    /// its place, at the ECU's own period, so its frequency does not change. Only
+    /// the content and the sender differ. `data` (with its length) is a fixed
+    /// payload; without it the data is random, as long as the ECU's own frames.
+    Masquerade {
+        id: u32,
+        data: Option<(u8, [u8; 8])>,
+    },
 }
 
 impl Attack {
@@ -37,6 +45,7 @@ impl Attack {
             Kind::Dos => "DoS",
             Kind::Fuzz { .. } => "Fuzzing",
             Kind::Spoof { .. } => "Spoofing",
+            Kind::Masquerade { .. } => "Masquerade",
         }
     }
 }
@@ -67,14 +76,21 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
             duration: Duration::from_secs(2),
             rate_hz: 1000.0,
         },
+        "masq" | "masquerade" => Attack {
+            kind: Kind::Masquerade { id: 0, data: None },
+            start: Duration::from_secs(1),
+            duration: Duration::from_secs(2),
+            // 0 means: send at the target ECU's own period (set `rate` to override).
+            rate_hz: 0.0,
+        },
         other => {
             return Err(format!(
-                "unknown attack '{other}', only 'dos', 'fuzz' and 'spoof' so far"
+                "unknown attack '{other}', only 'dos', 'fuzz', 'spoof' and 'masq' so far"
             ));
         }
     };
-    // A spoof must say which real ID it impersonates; there is no default.
-    let mut spoof_id_set = false;
+    // A spoof or masquerade must say which real ID it targets; there is no default.
+    let mut id_set = false;
     for option in options.split(',').filter(|o| !o.is_empty()) {
         let (key, value) = option
             .split_once('=')
@@ -87,20 +103,28 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
                 Kind::Fuzz { dlc } => *dlc = Some(parse_dlc(value)?),
                 _ => return Err("dlc is only for the fuzz attack".to_string()),
             },
-            "id" => match &mut attack.kind {
-                Kind::Spoof { id, .. } => {
-                    *id = parse_id(value)?;
-                    spoof_id_set = true;
+            "id" => {
+                let parsed = parse_id(value)?;
+                match &mut attack.kind {
+                    Kind::Spoof { id, .. } | Kind::Masquerade { id, .. } => {
+                        *id = parsed;
+                        id_set = true;
+                    }
+                    _ => {
+                        return Err("id is only for the spoof and masquerade attacks".to_string());
+                    }
                 }
-                _ => return Err("id is only for the spoof attack".to_string()),
-            },
+            }
             "data" => match &mut attack.kind {
                 Kind::Spoof { len, data, .. } => {
                     let (n, bytes) = parse_data(value)?;
                     *len = n;
                     *data = Some(bytes);
                 }
-                _ => return Err("data is only for the spoof attack".to_string()),
+                Kind::Masquerade { data, .. } => *data = Some(parse_data(value)?),
+                _ => {
+                    return Err("data is only for the spoof and masquerade attacks".to_string());
+                }
             },
             "len" => match &mut attack.kind {
                 // data already fixes the length, so the two cannot disagree.
@@ -113,11 +137,21 @@ pub fn parse(spec: &str) -> Result<Attack, String> {
             _ => return Err(format!("unknown attack option '{key}'")),
         }
     }
-    if attack.rate_hz <= 0.0 {
+    if attack.rate_hz < 0.0 {
+        return Err("rate must not be negative".to_string());
+    }
+    // Every attack but masquerade needs a rate; masquerade may borrow the period.
+    if attack.rate_hz == 0.0 && !matches!(attack.kind, Kind::Masquerade { .. }) {
         return Err("rate must be greater than 0".to_string());
     }
-    if matches!(attack.kind, Kind::Spoof { .. }) && !spoof_id_set {
-        return Err("spoof needs a target id, e.g. spoof:id=0x100".to_string());
+    match (&attack.kind, id_set) {
+        (Kind::Spoof { .. }, false) => {
+            return Err("spoof needs a target id, e.g. spoof:id=0x100".to_string());
+        }
+        (Kind::Masquerade { .. }, false) => {
+            return Err("masquerade needs a target id, e.g. masq:id=0x100".to_string());
+        }
+        _ => {}
     }
     Ok(attack)
 }
@@ -238,11 +272,35 @@ mod tests {
     }
 
     #[test]
+    fn masquerade_needs_an_id_and_borrows_the_period() {
+        let attack = parse("masq:id=0x100").unwrap();
+        assert_eq!(
+            attack.kind,
+            Kind::Masquerade {
+                id: 0x100,
+                data: None
+            }
+        );
+        assert_eq!(attack.class(), "Masquerade");
+        // rate_hz 0 is the signal to use the ECU's own period
+        assert_eq!(attack.rate_hz, 0.0);
+        // "masquerade" is accepted as well, and rate can still be set
+        assert_eq!(parse("masquerade:id=1,rate=50").unwrap().rate_hz, 50.0);
+        assert_eq!(
+            parse("masq:id=0x7ff,data=deadbeef").unwrap().kind,
+            Kind::Masquerade {
+                id: 0x7FF,
+                data: Some((4, [0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0]))
+            }
+        );
+    }
+
+    #[test]
     fn mistakes_are_reported() {
         for (spec, error) in [
             (
                 "replay",
-                "unknown attack 'replay', only 'dos', 'fuzz' and 'spoof' so far",
+                "unknown attack 'replay', only 'dos', 'fuzz', 'spoof' and 'masq' so far",
             ),
             ("fuzz:dlc=9", "bad dlc '9', use 0 to 8"),
             ("dos:dlc=2", "dlc is only for the fuzz attack"),
@@ -254,8 +312,14 @@ mod tests {
             ("spoof", "spoof needs a target id, e.g. spoof:id=0x100"),
             ("spoof:id=0x800", "bad id '0x800', use 0 to 0x7FF"),
             ("spoof:id=xyz", "bad id 'xyz', use 0 to 0x7FF"),
-            ("dos:id=1", "id is only for the spoof attack"),
-            ("dos:data=00", "data is only for the spoof attack"),
+            (
+                "dos:id=1",
+                "id is only for the spoof and masquerade attacks",
+            ),
+            (
+                "dos:data=00",
+                "data is only for the spoof and masquerade attacks",
+            ),
             ("dos:len=2", "len is only for the spoof attack"),
             (
                 "spoof:id=1,data=0,len=2",
@@ -265,6 +329,9 @@ mod tests {
                 "spoof:id=1,data=deadbeef,len=2",
                 "len and data cannot be used together",
             ),
+            ("masq", "masquerade needs a target id, e.g. masq:id=0x100"),
+            ("masq:id=1,rate=-5", "rate must not be negative"),
+            ("masq:id=1,len=2", "len is only for the spoof attack"),
         ] {
             assert_eq!(parse(spec), Err(error.to_string()));
         }

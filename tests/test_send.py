@@ -320,6 +320,44 @@ def test_spoof(kind):
     print(f"     {len(spoof)} spoof frames of 100, {len(real)} real 100 frames")
 
 
+def test_masq(kind):
+    """Masquerade: silence the real ECU and take its ID at its own period."""
+    names = ["tvcan0", "tvcan1"] if kind == "tvcan" else ["vcan0"]
+    fresh_interfaces(kind, names, 500000 if kind == "tvcan" else None)
+    listener = open_listener(names[-1])
+    # the target ID must be in the catalogue
+    code, err = error_of(CATALOG, names[0], f"/tmp/{time.monotonic_ns()}.csv",
+                         "attack=masq:id=0x7ff")
+    check(f"{kind}: masquerade needs an ID from the catalogue", (code, err),
+          (1, "Error: masquerade id 0x7ff is not in the catalogue"))
+
+    start_us, end_us = 1_000_000, 2_000_000  # start=1, dur=1
+    _, _, rows, _ = record(names[0], listener, 3, seed=2,
+                           attack="masq:id=0x100,data=deadbeef,start=1,dur=1")
+    masq = [r for r in rows if r["label"] == "1"]
+    payload = ["DE", "AD", "BE", "EF", "00", "00", "00", "00"]
+    check(f"{kind}: masquerade frames are 100, Masquerade, fixed payload",
+          (all(r["id"] == "0x100" and r["class"] == "Masquerade" and
+               r["source"] == "attacker" and int(r["len"]) == 4 and
+               [r[f"d{i}"] for i in range(8)] == payload for r in masq),
+           len(masq) > 50), (True, True))
+    ecu100 = [int(r["t_sent_us"]) for r in rows
+              if r["id"] == "0x100" and r["label"] == "0"]
+    # the real ECU 100 runs before and after, but is silent during the window
+    # (a 5 ms margin absorbs the jitter at the two edges)
+    check(f"{kind}: the real ECU 100 is silent during the attack",
+          (any(t < start_us for t in ecu100), any(t >= end_us for t in ecu100),
+           any(start_us + 5000 <= t < end_us - 5000 for t in ecu100)),
+          (True, True, False))
+    # the attacker keeps the ECU's ~10 ms period: no rate was given
+    times = sorted(int(r["t_sent_us"]) for r in masq)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    check(f"{kind}: masquerade keeps the ECU's ~10 ms period",
+          9000 < sum(gaps) / len(gaps) < 11000, True)
+    print(f"     {len(masq)} masquerade frames, mean gap "
+          f"{sum(gaps) / len(gaps):.0f} us, {len(ecu100)} real 100 frames")
+
+
 def test_full_queue():
     """A bus that is far too slow: drop frames, count them, and go on."""
     must("rmmod", "tvcan")
@@ -353,8 +391,8 @@ def main():
           (1, "Error: bad seed 'abc', use a whole number"))
     check("unknown attack",
           error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=replay"),
-          (1, "Error: unknown attack 'replay', only 'dos', 'fuzz' and 'spoof' "
-              "so far"))
+          (1, "Error: unknown attack 'replay', only 'dos', 'fuzz', 'spoof' and "
+              "'masq' so far"))
     check("dlc only for fuzz",
           error_of(CATALOG, "vcan0", "/tmp/a.csv", "attack=dos:dlc=2"),
           (1, "Error: dlc is only for the fuzz attack"))
@@ -373,12 +411,14 @@ def main():
         test_dos("tvcan")
         test_fuzz("tvcan")
         test_spoof("tvcan")
+        test_masq("tvcan")
         test_full_queue()
     else:
         test_sending("vcan")
         test_dos("vcan")
         test_fuzz("vcan")
         test_spoof("vcan")
+        test_masq("vcan")
     print("all passed" if not failures else f"{failures} FAILED")
     sys.exit(bool(failures))
 

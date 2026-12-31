@@ -34,6 +34,8 @@ struct Ecu {
     message: Message,
     schedule: Schedule,
     data: Random,
+    /// If set, a masquerade silences this ECU between these two times.
+    silent: Option<(Duration, Duration)>,
 }
 
 /// Sends all messages at the same time, each from its own thread. Runs until
@@ -48,6 +50,25 @@ pub fn send_all(
     // Before starting threads: they inherit that these signals do not kill us.
     let signals = block_stop_signals().map_err(|e| format!("signals: {e}"))?;
 
+    // A masquerade silences the ECU that owns the target ID and copies its
+    // period and length, so the attacker can take its place unnoticed.
+    let mut silence = None;
+    let mut masq_target = None;
+    if let Some(Attack {
+        kind: Kind::Masquerade { id, .. },
+        start,
+        duration,
+        ..
+    }) = &attack
+    {
+        let message = messages
+            .iter()
+            .find(|m| m.id == *id)
+            .ok_or_else(|| format!("masquerade id {id:#05x} is not in the catalogue"))?;
+        silence = Some((*id, *start, *start + *duration));
+        masq_target = Some((message.period, message.len));
+    }
+
     let shared = Arc::new(Shared {
         socket,
         log,
@@ -61,7 +82,7 @@ pub fn send_all(
     let mut stoppers = Vec::new();
 
     let mut seeds = Random::new(seed);
-    for ecu in create_ecus(messages, &mut seeds) {
+    for ecu in create_ecus(messages, &mut seeds, silence) {
         let shared = Arc::clone(&shared);
         let results = results.clone();
         let (stopper, stopped) = mpsc::channel();
@@ -79,7 +100,7 @@ pub fn send_all(
         let (stopper, stopped) = mpsc::channel();
         stoppers.push(stopper);
         threads.push(thread::spawn(move || {
-            if let Err(error) = run_attack(&shared, &attack, seed, &stopped) {
+            if let Err(error) = run_attack(&shared, &attack, seed, masq_target, &stopped) {
                 let _ = results.send(Err(error));
             }
         }));
@@ -116,12 +137,18 @@ fn block_stop_signals() -> nix::Result<SigSet> {
 
 /// Each ECU gets seeds of its own: otherwise, messages with the same period
 /// would always be sent together, with the same data.
-fn create_ecus(messages: Vec<Message>, seeds: &mut Random) -> Vec<Ecu> {
+fn create_ecus(
+    messages: Vec<Message>,
+    seeds: &mut Random,
+    silence: Option<(u32, Duration, Duration)>,
+) -> Vec<Ecu> {
     messages
         .into_iter()
         .map(|message| Ecu {
             schedule: Schedule::new(message.period, seeds.next()),
             data: Random::new(seeds.next()),
+            // Only the targeted ECU is silenced, and only in the attack window.
+            silent: silence.and_then(|(id, start, end)| (id == message.id).then_some((start, end))),
             message,
         })
         .collect()
@@ -157,6 +184,14 @@ fn run_ecu(shared: &Shared, mut ecu: Ecu, stopped: &Receiver<()>) -> Result<(), 
             return Ok(());
         }
 
+        // A masquerade silences this ECU for a while: it stays quiet so the
+        // attacker can send the same ID in its place.
+        if let Some((start, end)) = ecu.silent
+            && (start..end).contains(&time)
+        {
+            continue;
+        }
+
         let ready = shared.start.elapsed();
         if !send_frame(&shared.socket, &frame)? {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -188,11 +223,19 @@ fn run_attack(
     shared: &Shared,
     attack: &Attack,
     seed: u64,
+    masq_target: Option<(Duration, u8)>,
     stopped: &Receiver<()>,
 ) -> Result<(), String> {
     let class = attack.class();
     let mut random = Random::new(seed);
-    let interval = Duration::from_secs_f64(1.0 / attack.rate_hz);
+    // With no rate, a masquerade sends at the silenced ECU's own period.
+    let interval = match (attack.rate_hz, masq_target) {
+        (rate, _) if rate > 0.0 => Duration::from_secs_f64(1.0 / rate),
+        (_, Some((period, _))) => period,
+        (_, None) => return Err("attack has no rate".to_string()),
+    };
+    // A masquerade without a fixed payload copies the ECU's frame length.
+    let masq_len = masq_target.map(|(_, len)| len).unwrap_or(0);
     let end = attack.start + attack.duration;
     let mut target = attack.start;
 
@@ -203,7 +246,7 @@ fn run_attack(
         if shared.start.elapsed() >= end {
             break;
         }
-        let (id, len, data) = attack_payload(&attack.kind, &mut random);
+        let (id, len, data) = attack_payload(&attack.kind, masq_len, &mut random);
         let frame = build_frame(id, len, &data).ok_or("cannot build the attack frame")?;
         let ready = shared.start.elapsed();
         if send_frame(&shared.socket, &frame)? {
@@ -228,8 +271,9 @@ fn run_attack(
     Ok(())
 }
 
-/// The ID, length and data of the next attack frame.
-fn attack_payload(kind: &Kind, random: &mut Random) -> (u32, u8, [u8; 8]) {
+/// The ID, length and data of the next attack frame. `masq_len` is the length a
+/// masquerade uses when it has no fixed payload; it is ignored by the others.
+fn attack_payload(kind: &Kind, masq_len: u8, random: &mut Random) -> (u32, u8, [u8; 8]) {
     match *kind {
         // DoS: always the highest priority, with no data.
         Kind::Dos => (0x000, 0, [0; 8]),
@@ -243,6 +287,12 @@ fn attack_payload(kind: &Kind, random: &mut Random) -> (u32, u8, [u8; 8]) {
         Kind::Spoof { id, len, data } => {
             (id, len, data.unwrap_or_else(|| random_data(random, len)))
         }
+        // Masquerade: a fixed payload, or random data as long as the ECU's own.
+        Kind::Masquerade {
+            id,
+            data: Some((len, bytes)),
+        } => (id, len, bytes),
+        Kind::Masquerade { id, data: None } => (id, masq_len, random_data(random, masq_len)),
     }
 }
 
@@ -286,7 +336,28 @@ mod tests {
             period: Duration::from_millis(10),
             len: 8,
         };
-        create_ecus(vec![message(0x100), message(0x200)], &mut Random::new(seed))
+        create_ecus(
+            vec![message(0x100), message(0x200)],
+            &mut Random::new(seed),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_masquerade_silences_only_its_target() {
+        let message = |id| Message {
+            id,
+            period: Duration::from_millis(10),
+            len: 8,
+        };
+        let window = (Duration::from_secs(1), Duration::from_secs(2));
+        let ecus = create_ecus(
+            vec![message(0x100), message(0x200)],
+            &mut Random::new(1),
+            Some((0x100, window.0, window.1)),
+        );
+        assert_eq!(ecus[0].silent, Some(window));
+        assert_eq!(ecus[1].silent, None);
     }
 
     #[test]
@@ -317,16 +388,43 @@ mod tests {
     #[test]
     fn dos_payload_is_fixed_and_fuzz_payload_is_repeatable() {
         assert_eq!(
-            attack_payload(&Kind::Dos, &mut Random::new(1)),
+            attack_payload(&Kind::Dos, 0, &mut Random::new(1)),
             (0, 0, [0; 8])
         );
-        let fuzz = |seed| attack_payload(&Kind::Fuzz { dlc: None }, &mut Random::new(seed));
+        let fuzz = |seed| attack_payload(&Kind::Fuzz { dlc: None }, 0, &mut Random::new(seed));
         let (id, len, _) = fuzz(1);
         assert!(id <= 0x7FF && len <= 8);
         assert_eq!(fuzz(1), fuzz(1));
         assert_ne!(fuzz(1), fuzz(2));
-        let (_, len, _) = attack_payload(&Kind::Fuzz { dlc: Some(3) }, &mut Random::new(9));
+        let (_, len, _) = attack_payload(&Kind::Fuzz { dlc: Some(3) }, 0, &mut Random::new(9));
         assert_eq!(len, 3);
+    }
+
+    #[test]
+    fn masquerade_uses_the_ecu_length_unless_its_data_is_fixed() {
+        // Without a payload, the data is random and as long as the ECU's frames.
+        let (id, len, data) = attack_payload(
+            &Kind::Masquerade {
+                id: 0x100,
+                data: None,
+            },
+            6,
+            &mut Random::new(1),
+        );
+        assert_eq!((id, len), (0x100, 6));
+        assert!(data[..6].iter().any(|&b| b != 0) && data[6..] == [0, 0]);
+        // A fixed payload is sent exactly, with its own length.
+        assert_eq!(
+            attack_payload(
+                &Kind::Masquerade {
+                    id: 0x200,
+                    data: Some((2, [0xAB, 0xCD, 0, 0, 0, 0, 0, 0])),
+                },
+                6,
+                &mut Random::new(1),
+            ),
+            (0x200, 2, [0xAB, 0xCD, 0, 0, 0, 0, 0, 0])
+        );
     }
 
     #[test]
@@ -338,7 +436,7 @@ mod tests {
             data: Some([0xAB, 0xCD, 0, 0, 0, 0, 0, 0]),
         };
         assert_eq!(
-            attack_payload(&fixed, &mut Random::new(1)),
+            attack_payload(&fixed, 0, &mut Random::new(1)),
             (0x100, 2, [0xAB, 0xCD, 0, 0, 0, 0, 0, 0])
         );
         // Without a payload the ID stays, but the data is random and seeded.
@@ -349,6 +447,7 @@ mod tests {
                     len: 4,
                     data: None,
                 },
+                0,
                 &mut Random::new(1),
             )
         };

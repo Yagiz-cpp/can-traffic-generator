@@ -10,8 +10,8 @@ to inject labelled attacks (DoS, fuzzing, spoofing, suspension, masquerade).
 ## Status
 
 **Early development.** The program sends all messages of a catalogue
-periodically, with random data, and can add a denial-of-service, fuzzing or
-spoofing attack. More attacks are planned.
+periodically, with random data, and can add a denial-of-service, fuzzing,
+spoofing or masquerade attack. More attacks are planned.
 
 ```sh
 cargo run -- examples/catalog.csv vcan0 run1.log seed=1234   # the seed is optional
@@ -75,6 +75,18 @@ attacker (`label` 1, `class` `Spoofing`).
 
 ```sh
 cargo run -- examples/catalog.csv vcan0 run1.log attack=spoof:id=0x100,data=deadbeef
+```
+
+**Masquerade** (`attack=masq:id=...`) is spoofing done quietly: while it runs, the
+real ECU that owns the ID is silenced, and the attacker sends that ID in its
+place at the ECU's own period. The frequency of the ID does not change, so a
+detector that only counts frames per ID sees nothing; only the content and the
+sender differ. `id` must be in the catalogue. `data=00ff..` fixes the payload;
+without it the data is random, as long as the ECU's own frames. `rate=N` overrides
+the period. Its frames are logged with `class` `Masquerade`.
+
+```sh
+cargo run -- examples/catalog.csv vcan0 run1.log attack=masq:id=0x100,data=deadbeef
 ```
 
 ## License
